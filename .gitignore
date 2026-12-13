@@ -1,0 +1,47 @@
+# --- Client confidentiality (Guardrail #3) ---
+data/private/
+data/rfps/
+output/
+deliverables/
+*.rfp.pdf
+*_confidential.*
+# Generated deliverables
+*.xlsx
+*.docx
+!tests/fixtures/**/*.xlsx
+!tests/fixtures/**/*.docx
+!templates/**/*.xlsx
+!templates/**/*.docx
+
+# --- Secrets ---
+.env
+.env.*
+!.env.example
+*.pem
+service-account*.json
+
+# --- Local Qdrant vector store (banking-rag MCP) ---
+.qdrant_local/
+
+# --- LangGraph checkpoints (may contain unmasked state) ---
+checkpoints/
+*.sqlite
+*.db
+
+# --- Frontend ---
+node_modules/
+frontend/dist/
+.vite/
+*.tsbuildinfo
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/

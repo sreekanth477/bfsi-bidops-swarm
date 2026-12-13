@@ -1,0 +1,4 @@
+{
+  "name": "bfsi-bidops",
+  "description": "BFSI BidOps Swarm workspace plugin: banking-rag MCP server (Qdrant-backed vendor reference-architecture retrieval)."
+}

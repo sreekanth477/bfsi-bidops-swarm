@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "banking-rag": {
+      "command": "D:\\bfsi-bidops-swarm\\.venv\\Scripts\\python.exe",
+      "args": ["D:\\bfsi-bidops-swarm\\mcp_server\\banking_rag_mcp.py"],
+      "env": {
+        "QDRANT_PATH": "D:\\bfsi-bidops-swarm\\.qdrant_local",
+        "KB_DIR": "D:\\bfsi-bidops-swarm\\knowledge_base",
+        "COLLECTION_NAME": "bfsi_reference_arch"
+      },
+      "timeoutSeconds": 60
+    }
+  }
+}

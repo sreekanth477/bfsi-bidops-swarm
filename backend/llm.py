@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import threading
 from typing import Any, Literal, Protocol, TypeVar
 
 from pydantic import BaseModel
@@ -88,7 +89,74 @@ class GeminiLLM:
             ),
         )
         raw_json = response.text or "{}"
+        usage_meta = getattr(response, "usage_metadata", None)
+        if usage_meta is not None:
+            _record_thread_usage(
+                tier=tier,
+                prompt_tokens=int(getattr(usage_meta, "prompt_token_count", 0) or 0),
+                completion_tokens=int(getattr(usage_meta, "candidates_token_count", 0) or 0),
+                mock=False,
+            )
         return schema.model_validate_json(raw_json)
+
+
+_usage_local = threading.local()
+
+# Indicative per-1M token pricing (USD) for unit-economics estimation (PRD Section 2.3).
+_TIER_RATES_PER_M: dict[ModelTier, tuple[float, float]] = {
+    "fast": (0.15, 0.60),
+    "reasoning": (1.25, 5.00),
+}
+
+
+def _record_thread_usage(
+    *,
+    tier: ModelTier,
+    prompt_tokens: int,
+    completion_tokens: int,
+    mock: bool,
+) -> None:
+    acc: dict[str, Any] | None = getattr(_usage_local, "acc", None)
+    if acc is None:
+        return
+    acc["prompt_tokens"] += prompt_tokens
+    acc["completion_tokens"] += completion_tokens
+    acc["calls"] += 1
+    by_tier = acc["by_tier"].setdefault(tier, {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0})
+    by_tier["prompt_tokens"] += prompt_tokens
+    by_tier["completion_tokens"] += completion_tokens
+    by_tier["calls"] += 1
+    if not mock:
+        in_rate, out_rate = _TIER_RATES_PER_M[tier]
+        acc["estimated_usd"] = round(
+            acc["estimated_usd"]
+            + (prompt_tokens / 1_000_000) * in_rate
+            + (completion_tokens / 1_000_000) * out_rate,
+            6,
+        )
+
+
+def start_usage_tracking() -> None:
+    _usage_local.acc = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "calls": 0,
+        "estimated_usd": 0.0,
+        "by_tier": {},
+    }
+
+
+def snapshot_usage() -> dict[str, Any]:
+    acc: dict[str, Any] | None = getattr(_usage_local, "acc", None)
+    if acc is None:
+        return {}
+    return {
+        "prompt_tokens": acc["prompt_tokens"],
+        "completion_tokens": acc["completion_tokens"],
+        "calls": acc["calls"],
+        "estimated_usd": round(float(acc["estimated_usd"]), 6),
+        "by_tier": {k: dict(v) for k, v in acc["by_tier"].items()},
+    }
 
 
 class MockLLM:
@@ -673,7 +741,7 @@ class LLMRouter:
             raise ValueError(f"Unknown model tier '{tier}'. Expected 'fast' or 'reasoning'.")
 
         model_id = self.tier_models[tier]
-        return self._backend.complete(
+        result = self._backend.complete(
             model=model_id,
             tier=tier,
             prompt=prompt,
@@ -681,6 +749,16 @@ class LLMRouter:
             task=task,
             context=context,
         )
+        if self.mock:
+            est_prompt = max(1, len(str(prompt)) // 4)
+            est_comp = max(1, len(result.model_dump_json()) // 4)
+            _record_thread_usage(
+                tier=tier,
+                prompt_tokens=est_prompt,
+                completion_tokens=est_comp,
+                mock=True,
+            )
+        return result
 
 
 def is_mock_llm_enabled() -> bool:

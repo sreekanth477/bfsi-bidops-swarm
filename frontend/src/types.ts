@@ -126,10 +126,24 @@ export interface StepEvent {
   summary: Record<string, unknown>;
 }
 
+export interface TokenUsageSummary {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  calls?: number;
+  estimated_usd?: number;
+  by_tier?: Record<
+    string,
+    { prompt_tokens: number; completion_tokens: number; calls: number }
+  >;
+}
+
 export interface BidOpsState {
   thread_id: string;
   rfp_name: string;
   chunks: RfpChunk[];
+  redaction_counts?: Record<string, number>;
+  ingestion_warnings?: string[];
+  token_usage?: TokenUsageSummary;
   requirements: RequirementItem[];
   fit_gap: FitGapItem[];
   kb_evidence: Record<string, KBChunk>;
@@ -166,7 +180,16 @@ export interface ApproveResponse {
 export interface HealthResponse {
   status?: string;
   mock_llm: boolean;
-  kb_indexed?: number;
+  kb_indexed?: number | null;
+  checkpoint_db_ok?: boolean;
+}
+
+export interface ThreadSummary {
+  thread_id: string;
+  rfp_name: string;
+  status: ThreadRunStatus;
+  requirement_count: number;
+  human_approved: boolean;
 }
 
 export const PIPELINE_STAGES = [

@@ -6,12 +6,14 @@ All text sent to an LLM must be wrapped in `MaskedText`, produced solely by `scr
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from typing import Iterable
 
 from backend.graph.state import RfpChunk, VENDORS
 
+logger = logging.getLogger(__name__)
 PRICING_REDACTED = "[PRICING TABLE REDACTED]"
 
 # Vendor / regulator / standards tokens that must never be mistaken for a client name.
@@ -181,10 +183,20 @@ def _compile_client_pattern(terms: list[str]) -> re.Pattern[str] | None:
     return re.compile("|".join(parts), re.IGNORECASE)
 
 
-def scrub(text: str, client_terms: list[str] | None = None) -> MaskedText:
-    """Scrub PII, banking identifiers, and client names, returning `MaskedText`."""
+def scrub_with_stats(
+    text: str,
+    client_terms: list[str] | None = None,
+) -> tuple[MaskedText, dict[str, int]]:
+    """Scrub PII, banking identifiers, and client names, returning `(MaskedText, counts)`."""
+    counts: dict[str, int] = {}
     if not text:
-        return MaskedText("")
+        return MaskedText(""), counts
+
+    def _sub(pattern: re.Pattern[str], repl: str, value: str, bucket: str) -> str:
+        new_val, n = pattern.subn(repl, value)
+        if n:
+            counts[bucket] = counts.get(bucket, 0) + n
+        return new_val
 
     effective_terms: list[str] = []
     if client_terms:
@@ -195,31 +207,37 @@ def scrub(text: str, client_terms: list[str] | None = None) -> MaskedText:
     out = str(text)
 
     # 1. Structured alphanumeric identifiers first (prevents partial client/digit collisions).
-    out = _EMAIL_RE.sub("[EMAIL]", out)
-    out = _IFSC_RE.sub("[IFSC]", out)
-    out = _PAN_RE.sub("[PAN]", out)
+    out = _sub(_EMAIL_RE, "[EMAIL]", out, "emails")
+    out = _sub(_IFSC_RE, "[IFSC]", out, "ifsc")
+    out = _sub(_PAN_RE, "[PAN]", out, "pan")
 
     # 2. Context-labelled identifiers.
-    out = _LABELLED_ACCOUNT_RE.sub(r"\1[ACCOUNT]", out)
-    out = _LABELLED_AADHAAR_RE.sub(r"\1[AADHAAR]", out)
-    out = _LABELLED_PHONE_RE.sub(r"\1[PHONE]", out)
+    out = _sub(_LABELLED_ACCOUNT_RE, r"\1[ACCOUNT]", out, "accounts")
+    out = _sub(_LABELLED_AADHAAR_RE, r"\1[AADHAAR]", out, "aadhaar")
+    out = _sub(_LABELLED_PHONE_RE, r"\1[PHONE]", out, "phones")
 
     # 3. Formatted Aadhaar & phone numbers.
-    out = _FORMATTED_AADHAAR_RE.sub("[AADHAAR]", out)
-    out = _PLUS91_MOBILE_RE.sub("[PHONE]", out)
-    out = _PLUS91_LANDLINE_RE.sub("[PHONE]", out)
-    out = _ZERO_MOBILE_RE.sub("[PHONE]", out)
-    out = _SPACED_MOBILE_RE.sub("[PHONE]", out)
+    out = _sub(_FORMATTED_AADHAAR_RE, "[AADHAAR]", out, "aadhaar")
+    out = _sub(_PLUS91_MOBILE_RE, "[PHONE]", out, "phones")
+    out = _sub(_PLUS91_LANDLINE_RE, "[PHONE]", out, "phones")
+    out = _sub(_ZERO_MOBILE_RE, "[PHONE]", out, "phones")
+    out = _sub(_SPACED_MOBILE_RE, "[PHONE]", out, "phones")
 
     # 4. Standalone 9-18 digit runs (bank account numbers).
-    out = _BARE_ACCOUNT_RE.sub("[ACCOUNT]", out)
+    out = _sub(_BARE_ACCOUNT_RE, "[ACCOUNT]", out, "accounts")
 
     # 5. Client terms (explicit + env + heuristic corporate bank entities).
     client_re = _compile_client_pattern(effective_terms)
     if client_re is not None:
-        out = client_re.sub("[CLIENT]", out)
+        out = _sub(client_re, "[CLIENT]", out, "client_terms")
 
-    return MaskedText(out)
+    return MaskedText(out), counts
+
+
+def scrub(text: str, client_terms: list[str] | None = None) -> MaskedText:
+    """Scrub PII, banking identifiers, and client names, returning `MaskedText`."""
+    masked, _ = scrub_with_stats(text, client_terms=client_terms)
+    return masked
 
 
 def _headers_indicate_pricing(headers: Iterable[str]) -> bool:
@@ -253,24 +271,35 @@ def _is_pricing_table_chunk(chunk: RfpChunk) -> bool:
     return False
 
 
-def _redact_embedded_pricing_md_tables(text: str) -> str:
+def _redact_embedded_pricing_md_tables(text: str) -> tuple[str, int]:
+    redacted = 0
+
     def _replace(match: re.Match[str]) -> str:
+        nonlocal redacted
         block = match.group(1)
         headers = _extract_md_table_headers(block)
         if _headers_indicate_pricing(headers):
+            redacted += 1
             return PRICING_REDACTED
         return block
 
-    return _MD_TABLE_BLOCK_RE.sub(_replace, text)
+    return _MD_TABLE_BLOCK_RE.sub(_replace, text), redacted
 
 
-def mask_chunks(
+def _merge_counts(target: dict[str, int], delta: dict[str, int]) -> None:
+    for k, v in delta.items():
+        if v:
+            target[k] = target.get(k, 0) + v
+
+
+def mask_chunks_with_stats(
     chunks: list[RfpChunk],
     client_terms: list[str] | None = None,
-) -> list[RfpChunk]:
-    """Scrub all chunks and redact commercial pricing tables (Guardrail #3)."""
+) -> tuple[list[RfpChunk], dict[str, int]]:
+    """Scrub all chunks, redact commercial pricing tables, and log entity counts (Guardrail #3)."""
+    totals: dict[str, int] = {}
     if not chunks:
-        return []
+        return [], totals
 
     # Collect document-wide client terms so a client named on page 1 is masked on all pages.
     merged_terms: list[str] = []
@@ -281,11 +310,15 @@ def mask_chunks(
 
     masked: list[RfpChunk] = []
     for chunk in chunks:
-        scrubbed_section = (
-            str(scrub(chunk.section, merged_terms)) if chunk.section is not None else None
-        )
+        if chunk.section is not None:
+            scrubbed_sec_val, sec_counts = scrub_with_stats(chunk.section, merged_terms)
+            scrubbed_section: str | None = str(scrubbed_sec_val)
+            _merge_counts(totals, sec_counts)
+        else:
+            scrubbed_section = None
 
         if _is_pricing_table_chunk(chunk):
+            totals["pricing_tables"] = totals.get("pricing_tables", 0) + 1
             masked.append(
                 chunk.model_copy(
                     update={
@@ -297,18 +330,25 @@ def mask_chunks(
             )
             continue
 
-        text_after_tables = _redact_embedded_pricing_md_tables(chunk.text)
-        scrubbed_text = str(scrub(text_after_tables, merged_terms))
+        text_after_tables, table_redactions = _redact_embedded_pricing_md_tables(chunk.text)
+        if table_redactions:
+            totals["pricing_tables"] = totals.get("pricing_tables", 0) + table_redactions
+
+        scrubbed_text_val, text_counts = scrub_with_stats(text_after_tables, merged_terms)
+        _merge_counts(totals, text_counts)
+        scrubbed_text = str(scrubbed_text_val)
 
         scrubbed_rows: list[dict[str, str]] | None = None
         if chunk.table_rows is not None:
-            scrubbed_rows = [
-                {
-                    str(scrub(str(k), merged_terms)): str(scrub(str(v), merged_terms))
-                    for k, v in row.items()
-                }
-                for row in chunk.table_rows
-            ]
+            scrubbed_rows = []
+            for row in chunk.table_rows:
+                clean_row: dict[str, str] = {}
+                for k, v in row.items():
+                    sk, _ = scrub_with_stats(str(k), merged_terms)
+                    sv, vc = scrub_with_stats(str(v), merged_terms)
+                    _merge_counts(totals, vc)
+                    clean_row[str(sk)] = str(sv)
+                scrubbed_rows.append(clean_row)
 
         masked.append(
             chunk.model_copy(
@@ -320,4 +360,20 @@ def mask_chunks(
             )
         )
 
+    total_redactions = sum(totals.values())
+    logger.info(
+        "PII scrubber processed %d chunks with %d total redactions: %s",
+        len(masked),
+        total_redactions,
+        totals,
+    )
+    return masked, totals
+
+
+def mask_chunks(
+    chunks: list[RfpChunk],
+    client_terms: list[str] | None = None,
+) -> list[RfpChunk]:
+    """Scrub all chunks and redact commercial pricing tables (Guardrail #3)."""
+    masked, _ = mask_chunks_with_stats(chunks, client_terms=client_terms)
     return masked

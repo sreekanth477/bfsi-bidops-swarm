@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   approveAndExport,
   fetchHealth,
+  fetchRecentThreads,
   fetchThreadState,
   getExportUrl,
   startFileUploadRun,
@@ -28,7 +29,43 @@ import type {
   FitScore,
   HealthResponse,
   ThreadRunStatus,
+  ThreadSummary,
 } from './types';
+
+const LAST_THREAD_STORAGE_KEY = 'bidops_last_thread';
+
+function getInitialThreadId(): string | null {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromUrl = params.get('thread');
+    if (fromUrl && /^[A-Za-z0-9_-]{1,64}$/.test(fromUrl)) {
+      return fromUrl;
+    }
+    const stored = window.localStorage.getItem(LAST_THREAD_STORAGE_KEY);
+    if (stored && /^[A-Za-z0-9_-]{1,64}$/.test(stored)) {
+      return stored;
+    }
+  } catch {
+    // ignore storage/URL errors
+  }
+  return null;
+}
+
+function syncThreadInUrl(id: string | null) {
+  try {
+    const url = new URL(window.location.href);
+    if (id) {
+      url.searchParams.set('thread', id);
+      window.localStorage.setItem(LAST_THREAD_STORAGE_KEY, id);
+    } else {
+      url.searchParams.delete('thread');
+      window.localStorage.removeItem(LAST_THREAD_STORAGE_KEY);
+    }
+    window.history.replaceState({}, '', url.toString());
+  } catch {
+    // ignore history errors
+  }
+}
 
 type WorkbenchTab = 'overview' | 'fitgap' | 'architecture' | 'risks';
 
@@ -64,7 +101,10 @@ export const App: React.FC = () => {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<boolean>(false);
 
-  const [threadId, setThreadId] = useState<string | null>(null);
+  const [threadId, setThreadId] = useState<string | null>(() =>
+    getInitialThreadId(),
+  );
+  const [recentThreads, setRecentThreads] = useState<ThreadSummary[]>([]);
   const [isStartingRun, setIsStartingRun] = useState<boolean>(false);
   const [startError, setStartError] = useState<string | null>(null);
 
@@ -122,6 +162,23 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  const refreshRecentThreads = useCallback(async () => {
+    try {
+      const list = await fetchRecentThreads();
+      setRecentThreads(list);
+    } catch {
+      // ignore non-fatal history load errors
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshRecentThreads();
+  }, [refreshRecentThreads]);
+
+  useEffect(() => {
+    syncThreadInUrl(threadId);
+  }, [threadId]);
+
   const syncDraftsFromState = useCallback(
     (nextState: BidOpsState, preserveDirty: boolean) => {
       setDrafts((prev) => {
@@ -177,8 +234,23 @@ export const App: React.FC = () => {
     if (!threadId) return;
     if (lifecycle === 'interrupted' || lifecycle === 'export_ready') {
       void loadStateForThread(threadId, lifecycle === 'interrupted');
+      void refreshRecentThreads();
     }
-  }, [threadId, lifecycle, loadStateForThread]);
+  }, [threadId, lifecycle, loadStateForThread, refreshRecentThreads]);
+
+  const handleSelectThread = useCallback(
+    (selectedId: string) => {
+      setBidOpsState(null);
+      setBackendStatus(null);
+      setDrafts({});
+      setExportUrls(null);
+      setApproveError(null);
+      setStateLoadError(null);
+      setInspectedTarget(null);
+      setThreadId(selectedId);
+    },
+    [],
+  );
 
   const resetForNewRun = useCallback(() => {
     setThreadId(null);
@@ -360,6 +432,14 @@ export const App: React.FC = () => {
       (r) => r.severity === 'Critical' || r.severity === 'High',
     ).length;
 
+      const totalRedactions = Object.values(
+        bidOpsState.redaction_counts ?? {},
+      ).reduce((acc, n) => acc + n, 0);
+      const totalTokens =
+        (bidOpsState.token_usage?.prompt_tokens ?? 0) +
+        (bidOpsState.token_usage?.completion_tokens ?? 0);
+      const estimatedUsd = bidOpsState.token_usage?.estimated_usd ?? 0;
+
     return {
       totalReqs: bidOpsState.requirements.length,
       mandatoryCount,
@@ -370,6 +450,10 @@ export const App: React.FC = () => {
       criticalHighRisks,
       totalRisks: bidOpsState.risks.length,
       traceabilityClean: bidOpsState.traceability_flags.length === 0,
+      totalRedactions,
+      redactionEntries: Object.entries(bidOpsState.redaction_counts ?? {}),
+      totalTokens,
+      estimatedUsd,
     };
   }, [bidOpsState, drafts]);
 
@@ -384,6 +468,8 @@ export const App: React.FC = () => {
         healthError={healthError}
         activeRfpName={bidOpsState?.rfp_name ?? null}
         threadId={threadId}
+        recentThreads={recentThreads}
+        onSelectThread={handleSelectThread}
         onResetRun={resetForNewRun}
       />
 
@@ -434,6 +520,18 @@ export const App: React.FC = () => {
 
         {bidOpsState && kpis && (
           <div className="space-y-6 pb-8">
+            {bidOpsState.ingestion_warnings &&
+              bidOpsState.ingestion_warnings.length > 0 && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-5 py-3.5 text-xs text-amber-900">
+                  <div className="font-bold">Ingestion / OCR Warnings</div>
+                  <ul className="mt-1 list-disc space-y-0.5 pl-5">
+                    {bidOpsState.ingestion_warnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
             {/* Executive KPI Summary Strip */}
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
               <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
@@ -448,6 +546,17 @@ export const App: React.FC = () => {
                     Requirements ({kpis.mandatoryCount} Mandatory)
                   </span>
                 </div>
+                {kpis.totalRedactions > 0 && (
+                  <div
+                    data-testid="pii-redaction-pill"
+                    className="mt-1.5 inline-flex flex-wrap items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 ring-1 ring-emerald-200"
+                    title={kpis.redactionEntries
+                      .map(([k, v]) => `${k}: ${v}`)
+                      .join(', ')}
+                  >
+                    <span>{kpis.totalRedactions} PII/pricing items scrubbed</span>
+                  </div>
+                )}
               </div>
 
               <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
@@ -476,6 +585,17 @@ export const App: React.FC = () => {
                     across {kpis.sprints} Sprints
                   </span>
                 </div>
+                {kpis.totalTokens > 0 && (
+                  <div
+                    data-testid="token-telemetry-pill"
+                    className="mt-1.5 inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 font-mono text-[10px] font-medium text-slate-700"
+                  >
+                    <span>
+                      {kpis.totalTokens.toLocaleString()} tok &middot; $
+                      {kpis.estimatedUsd.toFixed(4)}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">

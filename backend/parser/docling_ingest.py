@@ -6,12 +6,13 @@ Supports `.pdf`, `.docx`, and `.md` without sending raw document content off-mac
 from __future__ import annotations
 
 from io import BytesIO
+import os
 from pathlib import Path
 import re
 from typing import Any
 
 from backend.graph.state import RfpChunk
-from backend.masking import mask_chunks
+from backend.masking import mask_chunks_with_stats
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 SAMPLE_RFP_PATH: Path = REPO_ROOT / "knowledge_base" / "sample_rfp_trade_modernization.md"
@@ -314,23 +315,73 @@ def _ingest_markdown(path: Path) -> list[RfpChunk]:
     return all_chunks
 
 
-def ingest_document(
+def _max_rfp_pages() -> int:
+    try:
+        return max(1, int(os.getenv("MAX_RFP_PAGES", "150")))
+    except ValueError:
+        return 150
+
+
+def _check_page_limit_and_warnings(
+    raw_chunks: list[RfpChunk],
+    suffix: str,
+    doc: Any = None,
+) -> list[str]:
+    warnings: list[str] = []
+    max_pages = _max_rfp_pages()
+
+    pages_dict = getattr(doc, "pages", None) if doc is not None else None
+    if isinstance(pages_dict, dict) and len(pages_dict) > max_pages:
+        raise ValueError(
+            f"RFP exceeds maximum allowed page limit ({len(pages_dict)} > {max_pages} pages per FR-01)."
+        )
+
+    numeric_pages = [
+        int(ch.page_ref)
+        for ch in raw_chunks
+        if ch.page_ref and ch.page_ref.isdigit()
+    ]
+    if numeric_pages and max(numeric_pages) > max_pages:
+        raise ValueError(
+            f"RFP exceeds maximum allowed page limit ({max(numeric_pages)} > {max_pages} pages per FR-01)."
+        )
+
+    if suffix == ".pdf":
+        page_count = len(pages_dict) if isinstance(pages_dict, dict) and pages_dict else max(numeric_pages or [1])
+        total_chars = sum(len(ch.text.strip()) for ch in raw_chunks)
+        has_tables = any(ch.is_table for ch in raw_chunks)
+        if page_count > 0 and (total_chars / page_count) < 80:
+            warnings.append(
+                f"Low extracted text density ({total_chars // page_count} chars/page across {page_count} pages). "
+                "PDF may be scanned; verify OCR table fidelity before approval."
+            )
+        if not has_tables:
+            warnings.append(
+                "No structured requirement tables detected in PDF; verify extracted requirements against original document."
+            )
+
+    return warnings
+
+
+def ingest_document_with_metadata(
     path: Path,
     client_terms: list[str] | None = None,
-) -> list[RfpChunk]:
-    """Parse `.pdf`, `.docx`, or `.md` with Docling and return PII-masked `RfpChunk`s."""
+) -> tuple[list[RfpChunk], dict[str, int], list[str]]:
+    """Parse `.pdf`, `.docx`, or `.md` with Docling and return `(masked_chunks, redaction_counts, warnings)`."""
     file_path = Path(path)
     if not file_path.is_file():
         raise FileNotFoundError(f"RFP document not found: {file_path}")
 
     suffix = file_path.suffix.lower()
+    doc_obj: Any = None
     if suffix in {".md", ".markdown"}:
         raw_chunks = _ingest_markdown(file_path)
     elif suffix in {".docx", ".pdf"}:
         converter = _get_converter(need_pdf=(suffix == ".pdf"))
         conv_res = converter.convert(file_path)
+        doc_obj = conv_res.document
         raw_chunks = _extract_chunks_from_doc(
-            conv_res.document,
+            doc_obj,
             default_page_ref="1",
             use_prov_page=True,
             chunk_counter_start=1,
@@ -338,4 +389,18 @@ def ingest_document(
     else:
         raise ValueError(f"Unsupported RFP format '{suffix}'. Expected .pdf, .docx, or .md")
 
-    return mask_chunks(raw_chunks, client_terms=client_terms)
+    warnings = _check_page_limit_and_warnings(raw_chunks, suffix, doc=doc_obj)
+    masked_chunks, redaction_counts = mask_chunks_with_stats(raw_chunks, client_terms=client_terms)
+    return masked_chunks, redaction_counts, warnings
+
+
+def ingest_document(
+    path: Path,
+    client_terms: list[str] | None = None,
+) -> list[RfpChunk]:
+    """Parse `.pdf`, `.docx`, or `.md` with Docling and return PII-masked `RfpChunk`s."""
+    masked_chunks, _counts, _warnings = ingest_document_with_metadata(
+        path,
+        client_terms=client_terms,
+    )
+    return masked_chunks

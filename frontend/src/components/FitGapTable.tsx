@@ -63,6 +63,8 @@ export const FitGapTable: React.FC<FitGapTableProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [scoreFilter, setScoreFilter] = useState<FitScore | 'ALL'>('ALL');
+  const [mandatoryOnly, setMandatoryOnly] = useState<boolean>(false);
+  const [editedOnly, setEditedOnly] = useState<boolean>(false);
   const [hoveredKbKey, setHoveredKbKey] = useState<string | null>(null);
 
   const reqMap = useMemo(() => {
@@ -99,24 +101,36 @@ export const FitGapTable: React.FC<FitGapTableProps> = ({
     return state.fit_gap.filter((item) => {
       const reqId = item.citation.req_id;
       const effectiveScore = drafts[reqId]?.score ?? item.score;
+      const effectiveNotes = drafts[reqId]?.architect_notes ?? item.architect_notes;
       if (scoreFilter !== 'ALL' && effectiveScore !== scoreFilter) {
         return false;
       }
-      if (!q) return true;
       const reqInfo = reqMap.get(reqId);
+      if (mandatoryOnly && !reqInfo?.mandatory) {
+        return false;
+      }
+      if (
+        editedOnly &&
+        !item.human_edited &&
+        effectiveScore === item.score &&
+        effectiveNotes === item.architect_notes
+      ) {
+        return false;
+      }
+      if (!q) return true;
       const haystack = [
         reqId,
         reqInfo?.category ?? '',
         reqInfo?.summary ?? '',
         item.rationale,
-        drafts[reqId]?.architect_notes ?? item.architect_notes,
+        effectiveNotes,
         ...Object.values(item.vendor_notes),
       ]
         .join(' ')
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [state.fit_gap, drafts, scoreFilter, searchQuery, reqMap]);
+  }, [state.fit_gap, drafts, scoreFilter, mandatoryOnly, editedOnly, searchQuery, reqMap]);
 
   const handleCitationClick = (citation: Citation) => {
     onInspectCitation({ citation });
@@ -181,9 +195,67 @@ export const FitGapTable: React.FC<FitGapTableProps> = ({
           )}
         </div>
 
+        {/* Distribution Bar */}
+        {state.fit_gap.length > 0 && (
+          <div className="flex h-2 w-full overflow-hidden rounded-full bg-slate-100">
+            {scoreCounts['Out-of-Box'] > 0 && (
+              <div
+                style={{ width: `${(scoreCounts['Out-of-Box'] / state.fit_gap.length) * 100}%` }}
+                className="bg-emerald-500 transition-all"
+                title={`Out-of-Box: ${scoreCounts['Out-of-Box']}`}
+              />
+            )}
+            {scoreCounts.Config > 0 && (
+              <div
+                style={{ width: `${(scoreCounts.Config / state.fit_gap.length) * 100}%` }}
+                className="bg-sky-500 transition-all"
+                title={`Config: ${scoreCounts.Config}`}
+              />
+            )}
+            {scoreCounts['Custom Build'] > 0 && (
+              <div
+                style={{ width: `${(scoreCounts['Custom Build'] / state.fit_gap.length) * 100}%` }}
+                className="bg-amber-500 transition-all"
+                title={`Custom Build: ${scoreCounts['Custom Build']}`}
+              />
+            )}
+            {scoreCounts['Needs SME'] > 0 && (
+              <div
+                style={{ width: `${(scoreCounts['Needs SME'] / state.fit_gap.length) * 100}%` }}
+                className="bg-purple-500 transition-all"
+                title={`Needs SME: ${scoreCounts['Needs SME']}`}
+              />
+            )}
+          </div>
+        )}
+
         {/* Filter Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="mandatory-only-btn"
+              onClick={() => setMandatoryOnly((v) => !v)}
+              className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                mandatoryOnly
+                  ? 'bg-rose-700 text-white'
+                  : 'bg-rose-50 text-rose-800 hover:bg-rose-100'
+              }`}
+            >
+              Mandatory Only
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditedOnly((v) => !v)}
+              className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                editedOnly
+                  ? 'bg-indigo-700 text-white'
+                  : 'bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+              }`}
+            >
+              Edited Only
+            </button>
+            <span className="mx-0.5 h-4 w-px bg-slate-200" />
             <button
               type="button"
               onClick={() => setScoreFilter('ALL')}

@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Callable, Literal
 
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 
@@ -41,7 +42,27 @@ def make_checkpointer(db_path: str | Path) -> SqliteSaver:
         conn_target = ":memory:"
 
     conn = sqlite3.connect(conn_target, check_same_thread=False)
-    saver = SqliteSaver(conn)
+    serde = JsonPlusSerializer(
+        allowed_msgpack_modules=[
+            ("backend.graph.state", "BidOpsState"),
+            ("backend.graph.state", "Citation"),
+            ("backend.graph.state", "Epic"),
+            ("backend.graph.state", "FitGapAssessment"),
+            ("backend.graph.state", "FitGapItem"),
+            ("backend.graph.state", "FitScore"),
+            ("backend.graph.state", "KBChunk"),
+            ("backend.graph.state", "RedTeamReport"),
+            ("backend.graph.state", "RequirementItem"),
+            ("backend.graph.state", "RequirementList"),
+            ("backend.graph.state", "RfpChunk"),
+            ("backend.graph.state", "RiskItem"),
+            ("backend.graph.state", "SafePlan"),
+            ("backend.graph.state", "Severity"),
+            ("backend.graph.state", "StepEvent"),
+            ("backend.graph.state", "UserStory"),
+        ]
+    )
+    saver = SqliteSaver(conn, serde=serde)
     saver.setup()
     return saver
 

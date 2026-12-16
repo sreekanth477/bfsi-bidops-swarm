@@ -1,11 +1,13 @@
 import React from 'react';
-import type { HealthResponse } from '../types';
+import type { HealthResponse, ThreadSummary } from '../types';
 
 interface HeaderProps {
   health: HealthResponse | null;
   healthError: boolean;
   activeRfpName: string | null;
   threadId: string | null;
+  recentThreads: ThreadSummary[];
+  onSelectThread: (id: string) => void;
   onResetRun: () => void;
 }
 
@@ -14,6 +16,8 @@ export const Header: React.FC<HeaderProps> = ({
   healthError,
   activeRfpName,
   threadId,
+  recentThreads,
+  onSelectThread,
   onResetRun,
 }) => {
   return (
@@ -57,6 +61,35 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {recentThreads.length > 0 && (
+            <label className="flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800/90 px-2.5 py-1 text-xs text-slate-300">
+              <span className="hidden text-slate-400 sm:inline">Runs:</span>
+              <select
+                aria-label="Recent RFP Runs"
+                data-testid="recent-runs-select"
+                value={threadId ?? ''}
+                onChange={(e) => {
+                  const chosen = e.target.value;
+                  if (chosen) onSelectThread(chosen);
+                }}
+                className="max-w-[180px] bg-transparent text-xs font-medium text-slate-100 focus:outline-none"
+              >
+                <option value="" className="bg-slate-900 text-slate-300">
+                  Switch saved run...
+                </option>
+                {recentThreads.map((t) => (
+                  <option
+                    key={t.thread_id}
+                    value={t.thread_id}
+                    className="bg-slate-900 text-slate-100"
+                  >
+                    #{t.thread_id.slice(0, 6)} · {t.rfp_name} ({t.status})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
           {activeRfpName && (
             <div className="flex items-center gap-2 rounded-md border border-slate-700 bg-slate-800/90 px-3 py-1.5 text-xs">
               <span className="font-medium text-slate-400">RFP:</span>

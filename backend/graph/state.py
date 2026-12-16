@@ -199,6 +199,9 @@ class BidOpsState(BaseModel):
     thread_id: str
     rfp_name: str
     chunks: list[RfpChunk] = Field(default_factory=list)
+    redaction_counts: dict[str, int] = Field(default_factory=dict)
+    ingestion_warnings: list[str] = Field(default_factory=list)
+    token_usage: dict[str, Any] = Field(default_factory=dict)
     requirements: list[RequirementItem] = Field(default_factory=list)
     fit_gap: list[FitGapItem] = Field(default_factory=list)
     kb_evidence: dict[str, KBChunk] = Field(default_factory=dict)  # chunk_id -> chunk

@@ -6,6 +6,7 @@ import type {
   RunResponse,
   StateResponse,
   ThreadRunStatus,
+  ThreadSummary,
 } from './types';
 
 async function parseError(res: Response): Promise<string> {
@@ -43,6 +44,17 @@ export async function fetchHealth(): Promise<HealthResponse> {
     throw new Error(await parseError(res));
   }
   return (await res.json()) as HealthResponse;
+}
+
+export async function fetchRecentThreads(): Promise<ThreadSummary[]> {
+  const res = await fetch('/api/rfp/threads', {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  const data = (await res.json()) as { threads?: ThreadSummary[] };
+  return Array.isArray(data.threads) ? data.threads : [];
 }
 
 export async function startSampleRun(

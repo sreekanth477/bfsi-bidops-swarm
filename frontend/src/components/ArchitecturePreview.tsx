@@ -26,7 +26,22 @@ export const ArchitecturePreview: React.FC<ArchitecturePreviewProps> = ({
   const [svgHtml, setSvgHtml] = useState<string | null>(null);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [showSource, setShowSource] = useState<boolean>(false);
+  const [zoom, setZoom] = useState<number>(100);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const seqRef = useRef<number>(0);
+
+  const handleDownloadSvg = () => {
+    if (!svgHtml) return;
+    const blob = new Blob([svgHtml], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'bfsi-bidops-architecture.svg';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -90,14 +105,86 @@ export const ArchitecturePreview: React.FC<ArchitecturePreviewProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowSource((prev) => !prev)}
-          className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
-        >
-          {showSource ? 'Hide Mermaid Source' : 'Toggle Mermaid Source'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {svgHtml && !renderError && (
+            <>
+              <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700">
+                <button
+                  type="button"
+                  aria-label="Zoom out diagram"
+                  onClick={() => setZoom((z) => Math.max(50, z - 25))}
+                  className="px-2 py-1 hover:bg-slate-100"
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoom(100)}
+                  className="border-x border-slate-200 px-2 py-1 font-mono text-[11px] hover:bg-slate-100"
+                >
+                  {zoom}%
+                </button>
+                <button
+                  type="button"
+                  aria-label="Zoom in diagram"
+                  onClick={() => setZoom((z) => Math.min(200, z + 25))}
+                  className="px-2 py-1 hover:bg-slate-100"
+                >
+                  +
+                </button>
+              </div>
+              <button
+                type="button"
+                data-testid="download-svg-btn"
+                onClick={handleDownloadSvg}
+                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
+              >
+                Download SVG
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsFullscreen((v) => !v)}
+                className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
+              >
+                {isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowSource((prev) => !prev)}
+            className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
+          >
+            {showSource ? 'Hide Mermaid Source' : 'Toggle Mermaid Source'}
+          </button>
+        </div>
       </div>
+
+      {isFullscreen && svgHtml && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col bg-slate-950/75 p-6 backdrop-blur-xs"
+          role="dialog"
+          aria-label="Fullscreen Architecture Diagram"
+        >
+          <div className="mb-3 flex items-center justify-between text-white">
+            <span className="text-sm font-bold">
+              Target Solution Architecture (Mermaid Preview)
+            </span>
+            <button
+              type="button"
+              onClick={() => setIsFullscreen(false)}
+              className="rounded-lg border border-slate-600 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-700"
+            >
+              Close
+            </button>
+          </div>
+          <div
+            className="flex-1 overflow-auto rounded-xl bg-white p-6 [&_svg]:mx-auto [&_svg]:h-auto [&_svg]:max-w-none"
+            dangerouslySetInnerHTML={{ __html: svgHtml }}
+          />
+        </div>
+      )}
 
       {renderError ? (
         <div className="mt-4 space-y-3">
@@ -111,10 +198,16 @@ export const ArchitecturePreview: React.FC<ArchitecturePreviewProps> = ({
       ) : (
         <div className="mt-4">
           {svgHtml ? (
-            <div
-              className="flex justify-center overflow-x-auto rounded-lg border border-slate-100 bg-slate-50/50 p-4 [&_svg]:max-w-full [&_svg]:h-auto"
-              dangerouslySetInnerHTML={{ __html: svgHtml }}
-            />
+            <div className="overflow-auto rounded-lg border border-slate-100 bg-slate-50/50 p-4">
+              <div
+                style={{
+                  transform: `scale(${zoom / 100})`,
+                  transformOrigin: 'top left',
+                }}
+                className="flex justify-center [&_svg]:max-w-full [&_svg]:h-auto"
+                dangerouslySetInnerHTML={{ __html: svgHtml }}
+              />
+            </div>
           ) : (
             <div className="flex h-44 items-center justify-center rounded-lg border border-slate-100 bg-slate-50 text-xs text-slate-500">
               Rendering Mermaid architecture diagram...

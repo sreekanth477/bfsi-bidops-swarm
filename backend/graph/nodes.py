@@ -46,7 +46,7 @@ from backend.graph.state import (
     VENDORS,
 )
 from backend.kb_client import KBClient, get_kb_client
-from backend.llm import LLMRouter, get_llm
+from backend.llm import LLMRouter, get_llm, snapshot_usage, start_usage_tracking
 from backend.masking import scrub
 
 EventSink = Callable[[StepEvent], None]
@@ -77,6 +77,29 @@ def _elapsed_ms(t0: float) -> int:
 def _emit(sink: EventSink | None, event: StepEvent) -> None:
     if sink is not None:
         sink(event)
+
+
+def _merge_token_usage(existing: dict[str, Any], delta: dict[str, Any]) -> dict[str, Any]:
+    if not delta:
+        return dict(existing)
+    merged: dict[str, Any] = {
+        "prompt_tokens": int(existing.get("prompt_tokens", 0)) + int(delta.get("prompt_tokens", 0)),
+        "completion_tokens": int(existing.get("completion_tokens", 0)) + int(delta.get("completion_tokens", 0)),
+        "calls": int(existing.get("calls", 0)) + int(delta.get("calls", 0)),
+        "estimated_usd": round(float(existing.get("estimated_usd", 0.0)) + float(delta.get("estimated_usd", 0.0)), 6),
+        "by_tier": {},
+    }
+    prev_tiers = existing.get("by_tier") or {}
+    new_tiers = delta.get("by_tier") or {}
+    for tier_name in set(prev_tiers) | set(new_tiers):
+        pt = prev_tiers.get(tier_name, {})
+        nt = new_tiers.get(tier_name, {})
+        merged["by_tier"][tier_name] = {
+            "prompt_tokens": int(pt.get("prompt_tokens", 0)) + int(nt.get("prompt_tokens", 0)),
+            "completion_tokens": int(pt.get("completion_tokens", 0)) + int(nt.get("completion_tokens", 0)),
+            "calls": int(pt.get("calls", 0)) + int(nt.get("calls", 0)),
+        }
+    return merged
 
 
 def _norm_col(col: str) -> str:
@@ -192,6 +215,7 @@ def rfp_decomposer(
         ),
     )
     try:
+        start_usage_tracking()
         deterministic = _extract_table_requirements(state.chunks)
         chunk_digest = "\n\n".join(
             f"[Chunk {c.chunk_id} | page={c.page_ref} | section={c.section or 'N/A'}]\n{c.text}"
@@ -237,7 +261,8 @@ def rfp_decomposer(
                 summary=summary,
             ),
         )
-        return {"requirements": requirements}
+        token_usage = _merge_token_usage(state.token_usage, snapshot_usage())
+        return {"requirements": requirements, "token_usage": token_usage}
     except GraphInterrupt:
         raise
     except Exception as exc:
@@ -281,6 +306,7 @@ def fit_gap_agent(
         ),
     )
     try:
+        start_usage_tracking()
         fit_gap: list[FitGapItem] = []
         kb_evidence: dict[str, KBChunk] = dict(state.kb_evidence)
 
@@ -378,7 +404,8 @@ def fit_gap_agent(
                 summary=summary,
             ),
         )
-        return {"fit_gap": fit_gap, "kb_evidence": kb_evidence}
+        token_usage = _merge_token_usage(state.token_usage, snapshot_usage())
+        return {"fit_gap": fit_gap, "kb_evidence": kb_evidence, "token_usage": token_usage}
     except GraphInterrupt:
         raise
     except Exception as exc:
@@ -479,6 +506,7 @@ def safe_architect(
             + f"Requirements:\n{req_lines}\n\nFit-Gap Assessments:\n{fg_lines}"
         )
 
+        start_usage_tracking()
         raw_plan = router.generate(
             "reasoning",
             prompt,
@@ -509,7 +537,8 @@ def safe_architect(
                 summary=summary,
             ),
         )
-        return {"safe_plan": plan, "revision_count": effective_revision}
+        token_usage = _merge_token_usage(state.token_usage, snapshot_usage())
+        return {"safe_plan": plan, "revision_count": effective_revision, "token_usage": token_usage}
     except GraphInterrupt:
         raise
     except Exception as exc:
@@ -587,6 +616,7 @@ def red_team_reviewer(
         ),
     )
     try:
+        start_usage_tracking()
         pre_checks = _run_bfsi_rule_prechecks(state)
         prompt = scrub(
             "Perform an adversarial BFSI Red-Team review across regulatory compliance (RBI data localisation, "
@@ -636,7 +666,8 @@ def red_team_reviewer(
                 summary=summary,
             ),
         )
-        return {"risks": report.risks, "traceability_flags": flags}
+        token_usage = _merge_token_usage(state.token_usage, snapshot_usage())
+        return {"risks": report.risks, "traceability_flags": flags, "token_usage": token_usage}
     except GraphInterrupt:
         raise
     except Exception as exc:

@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import hmac
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, AsyncIterator
 import uuid
 
 from dotenv import load_dotenv
-from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from langgraph.types import Command
 from sse_starlette.sse import EventSourceResponse
 from starlette.datastructures import UploadFile
@@ -32,12 +35,13 @@ from backend.graph.state import (
 from backend.graph.workflow import build_graph, make_checkpointer
 from backend.kb_client import get_kb_client
 from backend.llm import get_llm, is_mock_llm_enabled
-from backend.parser.docling_ingest import SAMPLE_RFP_PATH, ingest_document
+from backend.parser.docling_ingest import SAMPLE_RFP_PATH, ingest_document_with_metadata
 
 load_dotenv(override=False)
 
 _TERMINAL_STEP_STATUSES: frozenset[str] = frozenset({"interrupted", "export_ready", "error"})
 _ALLOWED_UPLOAD_SUFFIXES: frozenset[str] = frozenset({".pdf", ".docx", ".md", ".markdown"})
+_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 @dataclass
@@ -238,11 +242,107 @@ _extra_cors = [
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", *_extra_cors],
-    allow_origin_regex=r"^https://.*\.vercel\.app$",
+    allow_origin_regex=r"^https://bfsi-bidops-swarm(-[a-z0-9-]+)?\.vercel\.app$",
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key"],
 )
+
+
+class _SlidingWindowRateLimiter:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def allow(self, key: str, rpm: int) -> bool:
+        if rpm <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._lock:
+            q = self._hits[key]
+            while q and q[0] < cutoff:
+                q.popleft()
+            if len(q) >= rpm:
+                return False
+            q.append(now)
+            return True
+
+
+_rate_limiter = _SlidingWindowRateLimiter()
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+@app.middleware("http")
+async def _security_and_auth_middleware(request: Request, call_next: Any) -> Response:
+    # Optional Bearer / X-API-Key gate when API_AUTH_TOKEN is configured.
+    expected_token = os.getenv("API_AUTH_TOKEN", "").strip()
+    if expected_token and request.url.path.startswith("/api/rfp") and request.method != "OPTIONS":
+        auth_hdr = request.headers.get("authorization", "")
+        bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        api_key = request.headers.get("x-api-key", "").strip()
+        provided = bearer or api_key
+        if not provided or not hmac.compare_digest(provided, expected_token):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Unauthorized: valid API token required."},
+            )
+
+    response: Response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if request.url.path.startswith("/api/rfp"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+def _validate_thread_id(thread_id: str) -> str:
+    if not _THREAD_ID_RE.fullmatch(thread_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid thread_id format. Expected 1-64 alphanumeric, '-' or '_' characters.",
+        )
+    return thread_id
+
+
+def _safe_output_subdir(thread_id: str) -> Path:
+    _validate_thread_id(thread_id)
+    base = Path(os.getenv("OUTPUT_DIR", "./output")).resolve()
+    target = (base / thread_id).resolve()
+    if not target.is_relative_to(base):
+        raise HTTPException(status_code=400, detail="Invalid thread_id path.")
+    return target
+
+
+def _validate_upload_bytes(suffix: str, content: bytes) -> None:
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    try:
+        max_mb = max(1, int(os.getenv("MAX_UPLOAD_MB", "25")))
+    except ValueError:
+        max_mb = 25
+    max_bytes = max_mb * 1024 * 1024
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Uploaded file exceeds {max_mb} MB limit.",
+        )
+    if suffix == ".pdf" and not content.startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="Invalid PDF file header.")
+    if suffix == ".docx" and not content.startswith(b"PK\x03\x04"):
+        raise HTTPException(status_code=400, detail="Invalid DOCX archive header.")
+    if suffix in {".md", ".markdown"}:
+        try:
+            content.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Markdown upload must be valid UTF-8.") from exc
 
 
 def _thread_config(thread_id: str) -> dict[str, Any]:
@@ -325,14 +425,80 @@ def _execute_graph_worker(
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
+    kb_indexed: int | None = None
+    checkpoint_db_ok = True
+    try:
+        cp, _graph, _bus = _runtime.get_graph()
+        conn = getattr(cp, "conn", None)
+        if conn is not None:
+            conn.execute("SELECT 1").fetchone()
+    except Exception:
+        checkpoint_db_ok = False
+
+    try:
+        kb = get_kb_client()
+        store = getattr(kb, "_store", None)
+        if store is not None and hasattr(store, "count"):
+            kb_indexed = int(store.count())
+    except Exception:
+        kb_indexed = None
+
     return {
         "status": "ok",
         "mock_llm": is_mock_llm_enabled(),
+        "kb_indexed": kb_indexed,
+        "checkpoint_db_ok": checkpoint_db_ok,
     }
+
+
+@app.get("/api/rfp/threads")
+async def list_rfp_threads(limit: int = 20) -> dict[str, Any]:
+    cp, graph, bus = _runtime.get_graph()
+    capped_limit = max(1, min(limit, 50))
+    conn = getattr(cp, "conn", None)
+    seen_ids: list[str] = []
+
+    if conn is not None:
+        try:
+            rows = conn.execute(
+                "SELECT thread_id FROM checkpoints GROUP BY thread_id ORDER BY MAX(rowid) DESC LIMIT ?",
+                (capped_limit,),
+            ).fetchall()
+            seen_ids = [str(r[0]) for r in rows if r and r[0]]
+        except Exception:
+            seen_ids = []
+
+    threads: list[dict[str, Any]] = []
+    for tid in seen_ids:
+        try:
+            bid_state, _next_nodes, status = _inspect_thread_state(graph, bus, tid)
+            threads.append(
+                {
+                    "thread_id": tid,
+                    "rfp_name": bid_state.rfp_name,
+                    "status": status,
+                    "requirement_count": len(bid_state.requirements),
+                    "human_approved": bid_state.human_approved,
+                }
+            )
+        except HTTPException:
+            continue
+
+    return {"threads": threads}
 
 
 @app.post("/api/rfp/run", response_model=RunResponse)
 async def run_rfp(request: Request) -> RunResponse:
+    try:
+        rpm = int(os.getenv("RATE_LIMIT_RPM", "10"))
+    except ValueError:
+        rpm = 10
+    if not _rate_limiter.allow(_client_ip(request), rpm):
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded for RFP runs. Please wait a minute and retry.",
+        )
+
     _cp, graph, bus = _runtime.get_graph()
     thread_id = uuid.uuid4().hex[:12]
 
@@ -358,12 +524,13 @@ async def run_rfp(request: Request) -> RunResponse:
                     status_code=400,
                     detail=f"Unsupported file extension '{suffix}'. Upload .pdf, .docx, or .md.",
                 )
-            upload_dir = Path(os.getenv("OUTPUT_DIR", "./output")) / "_uploads" / thread_id
+            upload_dir = Path(os.getenv("OUTPUT_DIR", "./output")).resolve() / "_uploads" / thread_id
             upload_dir.mkdir(parents=True, exist_ok=True)
-            dest = upload_dir / safe_name
+            dest = (upload_dir / safe_name).resolve()
+            if not dest.is_relative_to(upload_dir):
+                raise HTTPException(status_code=400, detail="Invalid upload filename.")
             content_bytes = await upload.read()
-            if not content_bytes:
-                raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+            _validate_upload_bytes(suffix, content_bytes)
             dest.write_bytes(content_bytes)
             doc_path = dest
             rfp_name = safe_name
@@ -399,7 +566,11 @@ async def run_rfp(request: Request) -> RunResponse:
         raise HTTPException(status_code=404, detail=f"RFP source file not found: {doc_path}")
 
     try:
-        chunks = await asyncio.to_thread(ingest_document, doc_path, client_terms or None)
+        chunks, redaction_counts, ingestion_warnings = await asyncio.to_thread(
+            ingest_document_with_metadata,
+            doc_path,
+            client_terms or None,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -407,6 +578,8 @@ async def run_rfp(request: Request) -> RunResponse:
         thread_id=thread_id,
         rfp_name=rfp_name,
         chunks=chunks,
+        redaction_counts=redaction_counts,
+        ingestion_warnings=ingestion_warnings,
     )
     bus.create_run(thread_id, initial_state)
     worker = threading.Thread(
@@ -421,6 +594,7 @@ async def run_rfp(request: Request) -> RunResponse:
 
 @app.get("/api/rfp/stream/{thread_id}")
 async def stream_rfp(thread_id: str) -> EventSourceResponse:
+    _validate_thread_id(thread_id)
     _cp, graph, bus = _runtime.get_graph()
 
     if not bus.has_run(thread_id):
@@ -474,6 +648,7 @@ async def stream_rfp(thread_id: str) -> EventSourceResponse:
 
 @app.get("/api/rfp/state/{thread_id}")
 async def get_rfp_state(thread_id: str) -> dict[str, Any]:
+    _validate_thread_id(thread_id)
     _cp, graph, bus = _runtime.get_graph()
     bid_state, next_nodes, status = _inspect_thread_state(graph, bus, thread_id)
     return {
@@ -488,6 +663,7 @@ async def approve_rfp(
     thread_id: str,
     payload: ApprovalPayload = Body(default_factory=ApprovalPayload),
 ) -> dict[str, Any]:
+    _validate_thread_id(thread_id)
     _cp, graph, bus = _runtime.get_graph()
     _bid_state, _next_nodes, status = _inspect_thread_state(graph, bus, thread_id)
 
@@ -523,6 +699,7 @@ async def approve_rfp(
 
 @app.get("/api/rfp/export/{thread_id}/{format}")
 async def download_export(thread_id: str, format: str) -> FileResponse:
+    _validate_thread_id(thread_id)
     fmt = format.strip().lower()
     if fmt not in {"xlsx", "docx"}:
         raise HTTPException(
@@ -544,7 +721,7 @@ async def download_export(thread_id: str, format: str) -> FileResponse:
     file_path = Path(file_str) if file_str else None
 
     if file_path is None or not file_path.is_file():
-        out_root = Path(os.getenv("OUTPUT_DIR", "./output")) / thread_id
+        out_root = _safe_output_subdir(thread_id)
         out_root.mkdir(parents=True, exist_ok=True)
         if fmt == "xlsx":
             file_path = await asyncio.to_thread(write_rtm, bid_state, out_root / "rtm.xlsx")

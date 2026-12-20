@@ -29,6 +29,36 @@ async function parseError(res: Response): Promise<string> {
   return `${res.status} ${res.statusText || 'Request failed'}`;
 }
 
+const DEMO_SESSION_STORAGE_KEY = 'bidops_demo_session';
+
+export function getDemoSessionId(): string {
+  try {
+    const existing = window.localStorage.getItem(DEMO_SESSION_STORAGE_KEY);
+    if (existing && /^[A-Za-z0-9_-]{8,64}$/.test(existing)) {
+      return existing;
+    }
+    const bytes = new Uint8Array(8);
+    window.crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join(
+      '',
+    );
+    const generated = `sess-${hex}`;
+    window.localStorage.setItem(DEMO_SESSION_STORAGE_KEY, generated);
+    return generated;
+  } catch {
+    return 'sess-ephemeral';
+  }
+}
+
+function withSessionHeaders(
+  headers: Record<string, string> = {},
+): Record<string, string> {
+  return {
+    'X-Demo-Session': getDemoSessionId(),
+    ...headers,
+  };
+}
+
 export function parseClientTerms(raw: string): string[] {
   return raw
     .split(',')
@@ -46,15 +76,33 @@ export async function fetchHealth(): Promise<HealthResponse> {
   return (await res.json()) as HealthResponse;
 }
 
-export async function fetchRecentThreads(): Promise<ThreadSummary[]> {
+export async function fetchThreads(): Promise<ThreadSummary[]> {
   const res = await fetch('/api/rfp/threads', {
-    headers: { Accept: 'application/json' },
+    headers: withSessionHeaders({ Accept: 'application/json' }),
   });
   if (!res.ok) {
     throw new Error(await parseError(res));
   }
   const data = (await res.json()) as { threads?: ThreadSummary[] };
   return Array.isArray(data.threads) ? data.threads : [];
+}
+
+export const fetchRecentThreads = fetchThreads;
+
+export async function deleteThread(
+  threadId: string,
+): Promise<{ deleted: string }> {
+  const res = await fetch(
+    `/api/rfp/threads/${encodeURIComponent(threadId)}`,
+    {
+      method: 'DELETE',
+      headers: withSessionHeaders({ Accept: 'application/json' }),
+    },
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  return (await res.json()) as { deleted: string };
 }
 
 export async function startSampleRun(
@@ -67,10 +115,10 @@ export async function startSampleRun(
   }
   const res = await fetch('/api/rfp/run', {
     method: 'POST',
-    headers: {
+    headers: withSessionHeaders({
       'Content-Type': 'application/json',
       Accept: 'application/json',
-    },
+    }),
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
@@ -91,7 +139,7 @@ export async function startFileUploadRun(
   }
   const res = await fetch('/api/rfp/run', {
     method: 'POST',
-    headers: { Accept: 'application/json' },
+    headers: withSessionHeaders({ Accept: 'application/json' }),
     body: form,
   });
   if (!res.ok) {
@@ -136,10 +184,10 @@ export async function approveAndExport(
     `/api/rfp/approve/${encodeURIComponent(threadId)}`,
     {
       method: 'POST',
-      headers: {
+      headers: withSessionHeaders({
         'Content-Type': 'application/json',
         Accept: 'application/json',
-      },
+      }),
       body: JSON.stringify(payload),
     },
   );
@@ -166,4 +214,19 @@ export function formatElapsed(ms: number | null): string {
   if (ms === null || Number.isNaN(ms)) return '—';
   if (ms < 1000) return `${Math.round(ms)} ms`;
   return `${(ms / 1000).toFixed(2)} s`;
+}
+
+export function formatRelativeTime(isoTimestamp: string): string {
+  if (!isoTimestamp) return 'just now';
+  const parsed = Date.parse(isoTimestamp);
+  if (Number.isNaN(parsed)) return 'just now';
+  const diffSec = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  if (diffSec < 45) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 30) return `${diffDay}d ago`;
+  return new Date(parsed).toLocaleDateString();
 }

@@ -163,6 +163,13 @@ export type ThreadRunStatus =
   | 'completed'
   | 'error';
 
+export type RunHistoryStatus =
+  | 'running'
+  | 'awaiting_approval'
+  | 'approved'
+  | 'exported'
+  | 'error';
+
 export interface StateResponse {
   state: BidOpsState;
   next: string[];
@@ -170,6 +177,8 @@ export interface StateResponse {
 }
 
 export interface ApproveResponse {
+  thread_id?: string;
+  forked_from?: string | null;
   exports: {
     xlsx?: string;
     docx?: string;
@@ -178,7 +187,9 @@ export interface ApproveResponse {
 }
 
 export interface HealthResponse {
-  status?: string;
+  status: string;
+  public_demo_mode: boolean;
+  seeded_demo_thread_id: string | null;
   mock_llm: boolean;
   kb_indexed?: number | null;
   checkpoint_db_ok?: boolean;
@@ -186,10 +197,14 @@ export interface HealthResponse {
 
 export interface ThreadSummary {
   thread_id: string;
-  rfp_name: string;
-  status: ThreadRunStatus;
+  rfp_filename: string;
+  status: RunHistoryStatus;
   requirement_count: number;
-  human_approved: boolean;
+  critical_risk_count: number;
+  estimated_usd: number;
+  is_seeded_demo: boolean;
+  created_at: string;
+  updated_at: string;
 }
 
 export const PIPELINE_STAGES = [

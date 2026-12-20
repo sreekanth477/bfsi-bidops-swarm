@@ -7,6 +7,7 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import hmac
+import logging
 import os
 from pathlib import Path
 import re
@@ -33,15 +34,68 @@ from backend.graph.state import (
     StepEvent,
 )
 from backend.graph.workflow import build_graph, make_checkpointer
+from backend.history import RunIndex, RunStatus
 from backend.kb_client import get_kb_client
-from backend.llm import get_llm, is_mock_llm_enabled
+from backend.llm import GeminiLLM, LLMRouter, MockLLM, is_mock_llm_enabled
 from backend.parser.docling_ingest import SAMPLE_RFP_PATH, ingest_document_with_metadata
 
 load_dotenv(override=False)
 
+logger = logging.getLogger(__name__)
+
 _TERMINAL_STEP_STATUSES: frozenset[str] = frozenset({"interrupted", "export_ready", "error"})
 _ALLOWED_UPLOAD_SUFFIXES: frozenset[str] = frozenset({".pdf", ".docx", ".md", ".markdown"})
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+# --------------------------------------------------------------------------- Public demo mode
+SEEDED_DEMO_THREAD_ID = "demo-trade-finance-v1"
+PUBLIC_DEMO_RUNS_PER_MINUTE = 5
+PUBLIC_DEMO_MAX_UPLOAD_MB = 5
+_MULTIPART_OVERHEAD_BYTES = 64 * 1024
+_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+
+
+def _public_demo_mode() -> bool:
+    return os.getenv("PUBLIC_DEMO_MODE", "false").strip().lower() in _TRUTHY
+
+
+def _is_admin(request: Request) -> bool:
+    """True only when `X-Admin-Key` matches a non-empty `ADMIN_API_KEY` (constant-time)."""
+    expected = os.getenv("ADMIN_API_KEY", "").strip()
+    provided = request.headers.get("x-admin-key", "").strip()
+    if not expected or not provided:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _effective_mock(request: Request | None) -> bool:
+    """Public demo forces the deterministic MockLLM ($0 spend) unless a valid admin key is sent."""
+    if is_mock_llm_enabled():
+        return True
+    if _public_demo_mode():
+        return request is None or not _is_admin(request)
+    return False
+
+
+def _demo_session(request: Request) -> str | None:
+    raw = request.headers.get("x-demo-session", "").strip()
+    return raw if raw and _THREAD_ID_RE.fullmatch(raw) else None
+
+
+def _max_upload_mb() -> int:
+    try:
+        max_mb = max(1, int(os.getenv("MAX_UPLOAD_MB", "25")))
+    except ValueError:
+        max_mb = 25
+    if _public_demo_mode():
+        max_mb = min(max_mb, PUBLIC_DEMO_MAX_UPLOAD_MB)
+    return max_mb
+
+
+def _make_llm(mock: bool) -> LLMRouter:
+    if mock:
+        return LLMRouter(MockLLM(), mock=True)
+    return LLMRouter(GeminiLLM(), mock=False)
 
 
 @dataclass
@@ -154,15 +208,24 @@ class RunBus:
                 except ValueError:
                     pass
 
+    def remove(self, thread_id: str) -> None:
+        with self._lock:
+            self._runs.pop(thread_id, None)
+
 
 class _RuntimeManager:
-    """Lazily initializes and refreshes `(checkpointer, graph, bus)` against current env vars."""
+    """Lazily initializes `(checkpointer, run_index, graphs, bus)` against current env vars.
+
+    Two compiled graphs (live + mock LLM) share ONE `SqliteSaver`, so public-demo requests can
+    be forced onto the deterministic MockLLM without forking checkpoint storage.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._env_key: tuple[str, ...] | None = None
         self._checkpointer: Any = None
-        self._graph: Any = None
+        self._run_index: RunIndex | None = None
+        self._graphs: dict[bool, Any] = {}
         self.bus = RunBus()
 
     @staticmethod
@@ -170,49 +233,60 @@ class _RuntimeManager:
         return (
             os.getenv("CHECKPOINT_DB", "./checkpoints/bidops.sqlite"),
             os.getenv("KB_CLIENT", "mcp").strip().lower(),
-            os.getenv("MOCK_LLM", "true").strip().lower(),
             os.getenv("QDRANT_PATH", "./.qdrant_local"),
             os.getenv("KB_DIR", "./knowledge_base"),
             os.getenv("COLLECTION_NAME", "bfsi_reference_arch"),
             os.getenv("EMBEDDINGS", "fastembed"),
         )
 
-    def get_graph(self) -> tuple[Any, Any, RunBus]:
+    def _close_locked(self) -> None:
+        if self._checkpointer is not None:
+            conn = getattr(self._checkpointer, "conn", None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        if self._run_index is not None:
+            self._run_index.close()
+        self._checkpointer = None
+        self._run_index = None
+        self._graphs = {}
+        self._env_key = None
+
+    def _ensure_locked(self) -> None:
         key = self._current_key()
+        if self._checkpointer is None or self._env_key != key:
+            self._close_locked()
+            self._checkpointer = make_checkpointer(key[0])
+            self._run_index = RunIndex(key[0])
+            self._env_key = key
+
+    def get_graph(self, force_mock: bool = False) -> tuple[Any, Any, RunBus]:
+        use_mock = force_mock or is_mock_llm_enabled()
         with self._lock:
-            if self._graph is None or self._env_key != key:
-                if self._checkpointer is not None:
-                    conn = getattr(self._checkpointer, "conn", None)
-                    if conn is not None:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
-                db_path = key[0]
-                cp = make_checkpointer(db_path)
+            self._ensure_locked()
+            graph = self._graphs.get(use_mock)
+            if graph is None:
                 graph = build_graph(
-                    checkpointer=cp,
+                    checkpointer=self._checkpointer,
                     kb_client=get_kb_client(),
-                    llm=get_llm(),
+                    llm=_make_llm(use_mock),
                     event_sink=self.bus.publish,
+                    run_index=self._run_index,
                 )
-                self._checkpointer = cp
-                self._graph = graph
-                self._env_key = key
-            return self._checkpointer, self._graph, self.bus
+                self._graphs[use_mock] = graph
+            return self._checkpointer, graph, self.bus
+
+    def get_run_index(self) -> RunIndex:
+        with self._lock:
+            self._ensure_locked()
+            assert self._run_index is not None
+            return self._run_index
 
     def close(self) -> None:
         with self._lock:
-            if self._checkpointer is not None:
-                conn = getattr(self._checkpointer, "conn", None)
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-            self._checkpointer = None
-            self._graph = None
-            self._env_key = None
+            self._close_locked()
 
 
 _runtime = _RuntimeManager()
@@ -220,10 +294,24 @@ _runtime = _RuntimeManager()
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    if _public_demo_mode():
+        # Deterministic, offline retrieval for the public demo (no model downloads / drift).
+        os.environ["EMBEDDINGS"] = "hash"
     _runtime.get_graph()
+    try:
+        await asyncio.to_thread(_backfill_run_index)
+    except Exception:
+        logger.exception("rfp_runs backfill failed")
+    if _public_demo_mode():
+        try:
+            await asyncio.to_thread(_seed_demo_thread)
+        except Exception:
+            logger.exception("Public demo seeding of '%s' failed", SEEDED_DEMO_THREAD_ID)
     try:
         yield
     finally:
+        _rate_limiter.clear()
+        _demo_rate_limiter.clear()
         _runtime.close()
 
 
@@ -233,19 +321,46 @@ app = FastAPI(
     lifespan=_lifespan,
 )
 
-_extra_cors = [
-    origin.strip()
-    for origin in os.getenv("CORS_ORIGINS", "").split(",")
-    if origin.strip()
-]
+def _csv_env(name: str) -> list[str]:
+    return [part.strip().rstrip("/") for part in os.getenv(name, "").split(",") if part.strip()]
+
+
+# `ALLOWED_ORIGINS` (Vercel app URL, smart-sree-solutions, ...) + legacy `CORS_ORIGINS`.
+_cors_origins = list(
+    dict.fromkeys(
+        [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            *_csv_env("ALLOWED_ORIGINS"),
+            *_csv_env("CORS_ORIGINS"),
+        ]
+    )
+)
+
+class _DynamicCORSMiddleware(CORSMiddleware):
+    """Honors `ALLOWED_ORIGINS` / `CORS_ORIGINS` dynamically (including runtime/test updates)."""
+
+    def is_allowed_origin(self, origin: str) -> bool:
+        if super().is_allowed_origin(origin):
+            return True
+        normalized = origin.rstrip("/")
+        dynamic = {*_csv_env("ALLOWED_ORIGINS"), *_csv_env("CORS_ORIGINS")}
+        return normalized in dynamic
+
 
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", *_extra_cors],
+    _DynamicCORSMiddleware,
+    allow_origins=_cors_origins,
     allow_origin_regex=r"^https://bfsi-bidops-swarm(-[a-z0-9-]+)?\.vercel\.app$",
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-API-Key"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Content-Type",
+        "Authorization",
+        "X-API-Key",
+        "X-Admin-Key",
+        "X-Demo-Session",
+    ],
 )
 
 
@@ -268,8 +383,14 @@ class _SlidingWindowRateLimiter:
             q.append(now)
             return True
 
+    def clear(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
 
 _rate_limiter = _SlidingWindowRateLimiter()
+# Separate bucket so the strict public-demo quota never mixes with the private RATE_LIMIT_RPM.
+_demo_rate_limiter = _SlidingWindowRateLimiter()
 
 
 def _client_ip(request: Request) -> str:
@@ -324,10 +445,7 @@ def _safe_output_subdir(thread_id: str) -> Path:
 def _validate_upload_bytes(suffix: str, content: bytes) -> None:
     if not content:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    try:
-        max_mb = max(1, int(os.getenv("MAX_UPLOAD_MB", "25")))
-    except ValueError:
-        max_mb = 25
+    max_mb = _max_upload_mb()
     max_bytes = max_mb * 1024 * 1024
     if len(content) > max_bytes:
         raise HTTPException(
@@ -395,9 +513,33 @@ def _inspect_thread_state(
     return bid_state, next_nodes, status
 
 
+def _run_status_from_inspect(bid_state: BidOpsState, status: str, running: bool) -> RunStatus:
+    """Translate `_inspect_thread_state` lifecycle to an `rfp_runs.status` value."""
+    if status == "awaiting_approval":
+        return "awaiting_approval"
+    if status == "completed":
+        return "exported" if bid_state.exports else "approved"
+    if status == "running" and running:
+        return "running"
+    return "error"  # error, or an orphaned run with no live worker after restart
+
+
+def _sync_index_from_checkpoint(graph: Any, run_index: RunIndex, thread_id: str) -> None:
+    try:
+        snap = graph.get_state(_thread_config(thread_id))
+        values = getattr(snap, "values", None)
+        if not values:
+            return
+        bid_state = values if isinstance(values, BidOpsState) else BidOpsState.model_validate(values)
+        run_index.sync_metrics(bid_state)
+    except Exception:
+        logger.exception("Failed to sync rfp_runs metrics for thread %s", thread_id)
+
+
 def _execute_graph_worker(
     graph: Any,
     bus: RunBus,
+    run_index: RunIndex,
     thread_id: str,
     initial_state: BidOpsState,
 ) -> None:
@@ -405,8 +547,10 @@ def _execute_graph_worker(
     try:
         graph.invoke(initial_state, _thread_config(thread_id))
         bus.set_running(thread_id, running=False)
+        _sync_index_from_checkpoint(graph, run_index, thread_id)
     except BaseException as exc:
         bus.set_running(thread_id, running=False, error=str(exc))
+        run_index.set_status(thread_id, "error")
         rec = bus.get_record(thread_id)
         if not rec or not rec.history or rec.history[-1].status != "error":
             bus.publish(
@@ -420,18 +564,137 @@ def _execute_graph_worker(
             )
 
 
+def _backfill_run_index(limit: int = 50) -> None:
+    """Index checkpointed threads created before `rfp_runs` existed (one-time, bounded)."""
+    cp, graph, bus = _runtime.get_graph()
+    run_index = _runtime.get_run_index()
+    conn = getattr(cp, "conn", None)
+    if conn is None:
+        return
+    try:
+        rows = conn.execute(
+            "SELECT thread_id FROM checkpoints GROUP BY thread_id ORDER BY MAX(rowid) DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    except Exception:
+        return
+    known = run_index.known_thread_ids()
+    for row in rows:
+        tid = str(row[0]) if row and row[0] else ""
+        if not tid or tid in known or not _THREAD_ID_RE.fullmatch(tid):
+            continue
+        try:
+            bid_state, _next_nodes, status = _inspect_thread_state(graph, bus, tid)
+        except Exception:
+            continue
+        rec = bus.get_record(tid)
+        run_index.upsert_start(
+            tid,
+            rfp_filename=bid_state.rfp_name or tid,
+            status=_run_status_from_inspect(bid_state, status, bool(rec and rec.running)),
+            is_seeded_demo=(tid == SEEDED_DEMO_THREAD_ID),
+        )
+        run_index.sync_metrics(bid_state)
+
+
+def _seed_demo_thread() -> None:
+    """Seed the deterministic Trade Finance demo run (paused at the HITL gate) if missing.
+
+    Always uses the MockLLM graph ($0 spend). The synthetic sample RFP flows through the same
+    Docling ingest + PII masking pre-processor as any other run (Guardrail #3).
+    """
+    _cp, graph, bus = _runtime.get_graph(force_mock=True)
+    run_index = _runtime.get_run_index()
+    tid = SEEDED_DEMO_THREAD_ID
+
+    snap = graph.get_state(_thread_config(tid))
+    if snap is not None and getattr(snap, "values", None):
+        bid_state, _next_nodes, status = _inspect_thread_state(graph, bus, tid)
+        if run_index.get(tid) is None:
+            run_index.upsert_start(
+                tid,
+                rfp_filename=bid_state.rfp_name,
+                status=_run_status_from_inspect(bid_state, status, running=False),
+                is_seeded_demo=True,
+            )
+        run_index.mark_seeded(tid)
+        run_index.sync_metrics(bid_state)
+        return
+
+    chunks, redaction_counts, ingestion_warnings = ingest_document_with_metadata(SAMPLE_RFP_PATH)
+    initial_state = BidOpsState(
+        thread_id=tid,
+        rfp_name=SAMPLE_RFP_PATH.name,
+        chunks=chunks,
+        redaction_counts=redaction_counts,
+        ingestion_warnings=ingestion_warnings,
+    )
+    run_index.upsert_start(
+        tid, rfp_filename=SAMPLE_RFP_PATH.name, status="running", is_seeded_demo=True
+    )
+    bus.create_run(tid, initial_state)
+    _execute_graph_worker(graph, bus, run_index, tid, initial_state)
+    logger.info("Seeded public demo thread '%s'", tid)
+
+
+def _fork_seeded_thread(
+    graph: Any,
+    bus: RunBus,
+    run_index: RunIndex,
+    source_thread_id: str,
+    owner_session: str | None,
+) -> str:
+    """Copy the paused seeded demo into a fresh thread paused at `human_review`.
+
+    Keeps `demo-trade-finance-v1` pristine for every public visitor while still letting each
+    visitor exercise the full HITL approve -> export flow on their own copy.
+    """
+    snap = graph.get_state(_thread_config(source_thread_id))
+    src = (
+        snap.values
+        if isinstance(snap.values, BidOpsState)
+        else BidOpsState.model_validate(snap.values)
+    )
+    new_tid = f"demo-{uuid.uuid4().hex[:10]}"
+    forked = src.model_copy(
+        update={"thread_id": new_tid, "human_approved": False, "approver": None, "exports": {}}
+    )
+    run_index.upsert_start(
+        new_tid, rfp_filename=src.rfp_name, status="running", owner_session=owner_session
+    )
+    bus.create_run(new_tid, forked)
+    cfg = _thread_config(new_tid)
+    # Write the forked state as if `red_team_reviewer` just produced it; the conditional edge
+    # then routes to `human_review`, and `invoke(None)` re-enters the HITL interrupt.
+    graph.update_state(
+        cfg,
+        {name: getattr(forked, name) for name in BidOpsState.model_fields},
+        as_node="red_team_reviewer",
+    )
+    graph.invoke(None, cfg)
+    bus.set_running(new_tid, running=False)
+    run_index.sync_metrics(forked)
+    return new_tid
+
+
 # --------------------------------------------------------------------------- HTTP Endpoints
 
 
 @app.get("/api/health")
-async def health() -> dict[str, Any]:
+async def health(request: Request) -> dict[str, Any]:
     kb_indexed: int | None = None
     checkpoint_db_ok = True
+    seeded_demo_thread_id: str | None = None
+    public_demo = _public_demo_mode()
     try:
         cp, _graph, _bus = _runtime.get_graph()
         conn = getattr(cp, "conn", None)
         if conn is not None:
             conn.execute("SELECT 1").fetchone()
+        if public_demo:
+            seeded = _runtime.get_run_index().get(SEEDED_DEMO_THREAD_ID)
+            if seeded is not None and seeded.is_seeded_demo:
+                seeded_demo_thread_id = seeded.thread_id
     except Exception:
         checkpoint_db_ok = False
 
@@ -445,61 +708,93 @@ async def health() -> dict[str, Any]:
 
     return {
         "status": "ok",
-        "mock_llm": is_mock_llm_enabled(),
+        "public_demo_mode": public_demo,
+        "seeded_demo_thread_id": seeded_demo_thread_id,
+        "mock_llm": _effective_mock(request),
         "kb_indexed": kb_indexed,
         "checkpoint_db_ok": checkpoint_db_ok,
     }
 
 
 @app.get("/api/rfp/threads")
-async def list_rfp_threads(limit: int = 20) -> dict[str, Any]:
+async def list_rfp_threads(request: Request, limit: int = 30) -> dict[str, Any]:
+    """Recent runs from `rfp_runs` (`updated_at DESC`, max 30) for the Thread History Sidebar.
+
+    In public demo mode, anonymous callers only see the seeded demo plus runs started from
+    their own browser session (`X-Demo-Session`), so visitors never see each other's uploads.
+    """
+    run_index = _runtime.get_run_index()
+    public_demo = _public_demo_mode()
+    runs = run_index.list_recent(
+        limit,
+        owner_session=_demo_session(request),
+        scope_to_owner=public_demo and not _is_admin(request),
+    )
+    return {"threads": [r.public_dict() for r in runs], "public_demo_mode": public_demo}
+
+
+@app.delete("/api/rfp/threads/{thread_id}")
+async def delete_rfp_thread(thread_id: str) -> dict[str, Any]:
+    _validate_thread_id(thread_id)
+    if _public_demo_mode():
+        raise HTTPException(
+            status_code=403,
+            detail="Deleting saved runs is disabled in the public demo.",
+        )
     cp, graph, bus = _runtime.get_graph()
-    capped_limit = max(1, min(limit, 50))
-    conn = getattr(cp, "conn", None)
-    seen_ids: list[str] = []
+    run_index = _runtime.get_run_index()
+    summary = run_index.get(thread_id)
+    if summary is None:
+        # Raises 404 when neither the index nor the checkpointer knows this thread.
+        _inspect_thread_state(graph, bus, thread_id)
+    elif summary.is_seeded_demo:
+        raise HTTPException(status_code=403, detail="The seeded demo run cannot be deleted.")
 
-    if conn is not None:
+    rec = bus.get_record(thread_id)
+    if rec is not None and rec.running:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Thread '{thread_id}' is still running; retry once it pauses or completes.",
+        )
+
+    run_index.delete(thread_id)
+    delete_fn = getattr(cp, "delete_thread", None)
+    if callable(delete_fn):
         try:
-            rows = conn.execute(
-                "SELECT thread_id FROM checkpoints GROUP BY thread_id ORDER BY MAX(rowid) DESC LIMIT ?",
-                (capped_limit,),
-            ).fetchall()
-            seen_ids = [str(r[0]) for r in rows if r and r[0]]
+            await asyncio.to_thread(delete_fn, thread_id)
         except Exception:
-            seen_ids = []
-
-    threads: list[dict[str, Any]] = []
-    for tid in seen_ids:
-        try:
-            bid_state, _next_nodes, status = _inspect_thread_state(graph, bus, tid)
-            threads.append(
-                {
-                    "thread_id": tid,
-                    "rfp_name": bid_state.rfp_name,
-                    "status": status,
-                    "requirement_count": len(bid_state.requirements),
-                    "human_approved": bid_state.human_approved,
-                }
-            )
-        except HTTPException:
-            continue
-
-    return {"threads": threads}
+            logger.exception("Checkpoint delete failed for thread %s", thread_id)
+    bus.remove(thread_id)
+    return {"deleted": thread_id}
 
 
 @app.post("/api/rfp/run", response_model=RunResponse)
 async def run_rfp(request: Request) -> RunResponse:
-    try:
-        rpm = int(os.getenv("RATE_LIMIT_RPM", "10"))
-    except ValueError:
-        rpm = 10
-    if not _rate_limiter.allow(_client_ip(request), rpm):
+    public_demo = _public_demo_mode()
+    is_admin = _is_admin(request)
+    client_ip = _client_ip(request)
+    if public_demo and not is_admin:
+        allowed = _demo_rate_limiter.allow(client_ip, PUBLIC_DEMO_RUNS_PER_MINUTE)
+    else:
+        try:
+            rpm = int(os.getenv("RATE_LIMIT_RPM", "10"))
+        except ValueError:
+            rpm = 10
+        allowed = _rate_limiter.allow(client_ip, rpm)
+    if not allowed:
         raise HTTPException(
             status_code=429,
             detail="Rate limit exceeded for RFP runs. Please wait a minute and retry.",
         )
 
-    _cp, graph, bus = _runtime.get_graph()
+    # Reject oversized bodies before buffering them (exact per-file check runs after read).
+    max_mb = _max_upload_mb()
+    raw_len = (request.headers.get("content-length") or "").strip()
+    if raw_len.isdigit() and int(raw_len) > max_mb * 1024 * 1024 + _MULTIPART_OVERHEAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"Uploaded file exceeds {max_mb} MB limit.")
+
+    _cp, graph, bus = _runtime.get_graph(force_mock=_effective_mock(request))
+    run_index = _runtime.get_run_index()
     thread_id = uuid.uuid4().hex[:12]
 
     content_type = (request.headers.get("content-type") or "").lower()
@@ -581,10 +876,16 @@ async def run_rfp(request: Request) -> RunResponse:
         redaction_counts=redaction_counts,
         ingestion_warnings=ingestion_warnings,
     )
+    run_index.upsert_start(
+        thread_id,
+        rfp_filename=rfp_name,
+        status="running",
+        owner_session=_demo_session(request),
+    )
     bus.create_run(thread_id, initial_state)
     worker = threading.Thread(
         target=_execute_graph_worker,
-        args=(graph, bus, thread_id, initial_state),
+        args=(graph, bus, run_index, thread_id, initial_state),
         name=f"bidops-run-{thread_id}",
         daemon=True,
     )
@@ -661,10 +962,12 @@ async def get_rfp_state(thread_id: str) -> dict[str, Any]:
 @app.post("/api/rfp/approve/{thread_id}")
 async def approve_rfp(
     thread_id: str,
+    request: Request,
     payload: ApprovalPayload = Body(default_factory=ApprovalPayload),
 ) -> dict[str, Any]:
     _validate_thread_id(thread_id)
-    _cp, graph, bus = _runtime.get_graph()
+    _cp, graph, bus = _runtime.get_graph(force_mock=_effective_mock(request))
+    run_index = _runtime.get_run_index()
     _bid_state, _next_nodes, status = _inspect_thread_state(graph, bus, thread_id)
 
     if status != "awaiting_approval":
@@ -673,27 +976,44 @@ async def approve_rfp(
             detail=f"Thread '{thread_id}' is not awaiting human approval (current status: '{status}').",
         )
 
-    bus.set_running(thread_id, running=True, phase="approval")
+    target_id = thread_id
+    summary = run_index.get(thread_id)
+    if _public_demo_mode() and summary is not None and summary.is_seeded_demo:
+        try:
+            target_id = await asyncio.to_thread(
+                _fork_seeded_thread, graph, bus, run_index, thread_id, _demo_session(request)
+            )
+        except Exception as exc:
+            logger.exception("Failed to fork seeded demo thread")
+            raise HTTPException(
+                status_code=500, detail="Could not create a private copy of the seeded demo."
+            ) from exc
+
+    bus.set_running(target_id, running=True, phase="approval")
     try:
         await asyncio.to_thread(
             graph.invoke,
             Command(resume=payload.model_dump()),
-            _thread_config(thread_id),
+            _thread_config(target_id),
         )
     except ValueError as exc:
-        bus.set_running(thread_id, running=False)
+        bus.set_running(target_id, running=False)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        bus.set_running(thread_id, running=False, error=str(exc))
+        bus.set_running(target_id, running=False, error=str(exc))
+        run_index.set_status(target_id, "error")
         raise
     else:
-        bus.set_running(thread_id, running=False)
+        bus.set_running(target_id, running=False)
+        _sync_index_from_checkpoint(graph, run_index, target_id)
 
     return {
+        "thread_id": target_id,
+        "forked_from": thread_id if target_id != thread_id else None,
         "exports": {
-            "xlsx": f"/api/rfp/export/{thread_id}/xlsx",
-            "docx": f"/api/rfp/export/{thread_id}/docx",
-        }
+            "xlsx": f"/api/rfp/export/{target_id}/xlsx",
+            "docx": f"/api/rfp/export/{target_id}/docx",
+        },
     }
 
 

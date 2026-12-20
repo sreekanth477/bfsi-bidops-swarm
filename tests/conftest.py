@@ -33,6 +33,7 @@ def _isolated_bidops_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     output_dir.mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setenv("MOCK_LLM", "true")
+    monkeypatch.setenv("PUBLIC_DEMO_MODE", "false")
     monkeypatch.setenv("EMBEDDINGS", "hash")
     monkeypatch.setenv("KB_CLIENT", "inprocess")
     monkeypatch.setenv("QDRANT_PATH", ":memory:")

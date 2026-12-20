@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   approveAndExport,
+  deleteThread,
   fetchHealth,
-  fetchRecentThreads,
+  fetchThreads,
   fetchThreadState,
   getExportUrl,
   startFileUploadRun,
@@ -19,6 +20,7 @@ import { Header } from './components/Header';
 import { PiBacklog } from './components/PiBacklog';
 import { PipelineTracker } from './components/PipelineTracker';
 import { RiskRegister } from './components/RiskRegister';
+import { ThreadHistorySidebar } from './components/ThreadHistorySidebar';
 import { UploadPanel } from './components/UploadPanel';
 import { useRunStream } from './hooks/useRunStream';
 import type {
@@ -33,20 +35,30 @@ import type {
 } from './types';
 
 const LAST_THREAD_STORAGE_KEY = 'bidops_last_thread';
+const SIDEBAR_COLLAPSED_STORAGE_KEY = 'bidops_sidebar_collapsed';
+const VALID_THREAD_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
-function getInitialThreadId(): string | null {
+function getUrlThreadId(): string | null {
   try {
     const params = new URLSearchParams(window.location.search);
     const fromUrl = params.get('thread');
-    if (fromUrl && /^[A-Za-z0-9_-]{1,64}$/.test(fromUrl)) {
+    if (fromUrl && VALID_THREAD_RE.test(fromUrl)) {
       return fromUrl;
     }
+  } catch {
+    // ignore URL errors
+  }
+  return null;
+}
+
+function getStoredThreadId(): string | null {
+  try {
     const stored = window.localStorage.getItem(LAST_THREAD_STORAGE_KEY);
-    if (stored && /^[A-Za-z0-9_-]{1,64}$/.test(stored)) {
+    if (stored && VALID_THREAD_RE.test(stored)) {
       return stored;
     }
   } catch {
-    // ignore storage/URL errors
+    // ignore storage errors
   }
   return null;
 }
@@ -98,13 +110,26 @@ function triggerFileDownload(url: string, suggestedFilename: string) {
 }
 
 export const App: React.FC = () => {
+  const initialUrlThreadRef = useRef<string | null>(getUrlThreadId());
+  const initialStoredThreadRef = useRef<string | null>(getStoredThreadId());
+  const initialResolvedRef = useRef<boolean>(initialUrlThreadRef.current !== null);
+
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<boolean>(false);
 
-  const [threadId, setThreadId] = useState<string | null>(() =>
-    getInitialThreadId(),
+  const [threadId, setThreadId] = useState<string | null>(
+    () => initialUrlThreadRef.current,
   );
   const [recentThreads, setRecentThreads] = useState<ThreadSummary[]>([]);
+  const [deletingThreadId, setDeletingThreadId] = useState<string | null>(null);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState<boolean>(false);
   const [isStartingRun, setIsStartingRun] = useState<boolean>(false);
   const [startError, setStartError] = useState<string | null>(null);
 
@@ -136,19 +161,32 @@ export const App: React.FC = () => {
     markApprovedLocally,
   } = useRunStream(threadId);
 
-  // Poll /api/health on mount and periodically
+  // Poll /api/health on mount and periodically; auto-load seeded demo when no ?thread= param
   useEffect(() => {
     let active = true;
     const check = async () => {
       try {
         const res = await fetchHealth();
-        if (active) {
-          setHealth(res);
-          setHealthError(false);
+        if (!active) return;
+        setHealth(res);
+        setHealthError(false);
+
+        if (!initialResolvedRef.current) {
+          initialResolvedRef.current = true;
+          if (res.public_demo_mode && res.seeded_demo_thread_id) {
+            setThreadId(res.seeded_demo_thread_id);
+          } else if (initialStoredThreadRef.current) {
+            setThreadId(initialStoredThreadRef.current);
+          }
         }
       } catch {
-        if (active) {
-          setHealthError(true);
+        if (!active) return;
+        setHealthError(true);
+        if (!initialResolvedRef.current) {
+          initialResolvedRef.current = true;
+          if (initialStoredThreadRef.current) {
+            setThreadId(initialStoredThreadRef.current);
+          }
         }
       }
     };
@@ -164,7 +202,7 @@ export const App: React.FC = () => {
 
   const refreshRecentThreads = useCallback(async () => {
     try {
-      const list = await fetchRecentThreads();
+      const list = await fetchThreads();
       setRecentThreads(list);
     } catch {
       // ignore non-fatal history load errors
@@ -175,7 +213,23 @@ export const App: React.FC = () => {
     void refreshRecentThreads();
   }, [refreshRecentThreads]);
 
+  // Keep sidebar statuses fresh while any run is actively executing
+  const hasRunningThread =
+    lifecycle === 'running' ||
+    recentThreads.some((t) => t.status === 'running');
+
   useEffect(() => {
+    if (!hasRunningThread) return;
+    const timer = window.setInterval(() => {
+      void refreshRecentThreads();
+    }, 3000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [hasRunningThread, refreshRecentThreads]);
+
+  useEffect(() => {
+    if (!initialResolvedRef.current && threadId === null) return;
     syncThreadInUrl(threadId);
   }, [threadId]);
 
@@ -207,14 +261,20 @@ export const App: React.FC = () => {
       setStateLoadError(null);
       try {
         const snap = await fetchThreadState(id);
-        setBidOpsState(snap.state);
         setBackendStatus(snap.status);
+        if (snap.status === 'running' && snap.state.requirements.length === 0) {
+          // Brand-new run still decomposing; let SSE stream drive progress until checkpoint lands
+          return;
+        }
+        setBidOpsState(snap.state);
         syncDraftsFromState(snap.state, preserveDirty);
         if (snap.state.human_approved || snap.status === 'completed') {
           setExportUrls({
             xlsx: normalizeExportUrl(id, 'xlsx', snap.state.exports?.xlsx),
             docx: normalizeExportUrl(id, 'docx', snap.state.exports?.docx),
           });
+        } else {
+          setExportUrls(null);
         }
       } catch (err) {
         setStateLoadError(
@@ -229,7 +289,13 @@ export const App: React.FC = () => {
     [syncDraftsFromState],
   );
 
-  // Fetch /api/rfp/state/{id} when interrupted or export_ready arrives
+  // Immediately load checkpointed state when switching/restoring a threadId
+  useEffect(() => {
+    if (!threadId) return;
+    void loadStateForThread(threadId, false);
+  }, [threadId, loadStateForThread]);
+
+  // Refresh /api/rfp/state/{id} and sidebar list when SSE stream reaches interrupted or export_ready
   useEffect(() => {
     if (!threadId) return;
     if (lifecycle === 'interrupted' || lifecycle === 'export_ready') {
@@ -238,21 +304,44 @@ export const App: React.FC = () => {
     }
   }, [threadId, lifecycle, loadStateForThread, refreshRecentThreads]);
 
+  const handleToggleSidebarCollapse = useCallback(() => {
+    setIsSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(
+          SIDEBAR_COLLAPSED_STORAGE_KEY,
+          next ? '1' : '0',
+        );
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
   const handleSelectThread = useCallback(
     (selectedId: string) => {
+      initialResolvedRef.current = true;
+      if (selectedId === threadId) {
+        void loadStateForThread(selectedId, true);
+        return;
+      }
       setBidOpsState(null);
       setBackendStatus(null);
       setDrafts({});
       setExportUrls(null);
       setApproveError(null);
+      setStartError(null);
       setStateLoadError(null);
       setInspectedTarget(null);
       setThreadId(selectedId);
     },
-    [],
+    [threadId, loadStateForThread],
   );
 
   const resetForNewRun = useCallback(() => {
+    initialResolvedRef.current = true;
+    syncThreadInUrl(null);
     setThreadId(null);
     setBidOpsState(null);
     setBackendStatus(null);
@@ -265,6 +354,32 @@ export const App: React.FC = () => {
     setActiveTab('overview');
   }, []);
 
+  const handleOpenSeededDemo = useCallback(() => {
+    const seeded = health?.seeded_demo_thread_id;
+    if (!seeded) return;
+    handleSelectThread(seeded);
+  }, [health?.seeded_demo_thread_id, handleSelectThread]);
+
+  const handleDeleteThread = useCallback(
+    async (idToDelete: string) => {
+      setDeletingThreadId(idToDelete);
+      try {
+        await deleteThread(idToDelete);
+        await refreshRecentThreads();
+        if (threadId === idToDelete) {
+          resetForNewRun();
+        }
+      } catch (err) {
+        setStateLoadError(
+          err instanceof Error ? err.message : 'Failed to delete saved run.',
+        );
+      } finally {
+        setDeletingThreadId(null);
+      }
+    },
+    [threadId, refreshRecentThreads, resetForNewRun],
+  );
+
   const handleStartSample = useCallback(async (clientTerms: string) => {
     setIsStartingRun(true);
     setStartError(null);
@@ -276,10 +391,12 @@ export const App: React.FC = () => {
     setInspectedTarget(null);
     setActiveTab('overview');
 
-    try {
-      const res = await startSampleRun(clientTerms);
-      setThreadId(res.thread_id);
-    } catch (err) {
+      try {
+        const res = await startSampleRun(clientTerms);
+        initialResolvedRef.current = true;
+        setThreadId(res.thread_id);
+        void refreshRecentThreads();
+      } catch (err) {
       setStartError(
         err instanceof Error
           ? err.message
@@ -288,7 +405,7 @@ export const App: React.FC = () => {
     } finally {
       setIsStartingRun(false);
     }
-  }, []);
+  }, [refreshRecentThreads]);
 
   const handleUploadFile = useCallback(
     async (file: File, clientTerms: string) => {
@@ -304,7 +421,9 @@ export const App: React.FC = () => {
 
       try {
         const res = await startFileUploadRun(file, clientTerms);
+        initialResolvedRef.current = true;
         setThreadId(res.thread_id);
+        void refreshRecentThreads();
       } catch (err) {
         setStartError(
           err instanceof Error ? err.message : 'Failed to upload RFP document.',
@@ -313,7 +432,7 @@ export const App: React.FC = () => {
         setIsStartingRun(false);
       }
     },
-    [],
+    [refreshRecentThreads],
   );
 
   const handleChangeScore = useCallback((reqId: string, score: FitScore) => {
@@ -380,19 +499,32 @@ export const App: React.FC = () => {
         fit_gap: pendingEdits,
         approver: 'lead_architect',
       });
-      const xlsxUrl = normalizeExportUrl(threadId, 'xlsx', res.exports?.xlsx);
-      const docxUrl = normalizeExportUrl(threadId, 'docx', res.exports?.docx);
+      const resolvedId = res.thread_id || threadId;
+      const xlsxUrl = normalizeExportUrl(
+        resolvedId,
+        'xlsx',
+        res.exports?.xlsx,
+      );
+      const docxUrl = normalizeExportUrl(
+        resolvedId,
+        'docx',
+        res.exports?.docx,
+      );
 
+      if (resolvedId !== threadId) {
+        setThreadId(resolvedId);
+      }
       setExportUrls({ xlsx: xlsxUrl, docx: docxUrl });
       markApprovedLocally();
-      await loadStateForThread(threadId, false);
+      await loadStateForThread(resolvedId, false);
+      void refreshRecentThreads();
 
       // Auto-trigger both downloads with a short stagger so browsers permit both streams
-      triggerFileDownload(xlsxUrl, `rtm-${threadId.slice(0, 8)}.xlsx`);
+      triggerFileDownload(xlsxUrl, `rtm-${resolvedId.slice(0, 8)}.xlsx`);
       window.setTimeout(() => {
         triggerFileDownload(
           docxUrl,
-          `proposal-brief-${threadId.slice(0, 8)}.docx`,
+          `proposal-brief-${resolvedId.slice(0, 8)}.docx`,
         );
       }, 350);
     } catch (err) {
@@ -410,6 +542,7 @@ export const App: React.FC = () => {
     pendingEdits,
     markApprovedLocally,
     loadStateForThread,
+    refreshRecentThreads,
   ]);
 
   const handleInspectPlainCitation = useCallback((citation: Citation) => {
@@ -468,12 +601,29 @@ export const App: React.FC = () => {
         healthError={healthError}
         activeRfpName={bidOpsState?.rfp_name ?? null}
         threadId={threadId}
-        recentThreads={recentThreads}
-        onSelectThread={handleSelectThread}
+        threadCount={recentThreads.length}
+        onToggleMobileSidebar={() => setIsMobileSidebarOpen((o) => !o)}
+        onOpenSeededDemo={handleOpenSeededDemo}
         onResetRun={resetForNewRun}
       />
 
-      <main className="mx-auto w-full max-w-[1440px] flex-1 space-y-6 px-4 py-6 sm:px-6">
+      <div className="flex flex-1">
+        <ThreadHistorySidebar
+          threads={recentThreads}
+          activeThreadId={threadId}
+          publicDemoMode={Boolean(health?.public_demo_mode)}
+          isCollapsed={isSidebarCollapsed}
+          isMobileOpen={isMobileSidebarOpen}
+          deletingThreadId={deletingThreadId}
+          onToggleCollapse={handleToggleSidebarCollapse}
+          onCloseMobile={() => setIsMobileSidebarOpen(false)}
+          onSelectThread={handleSelectThread}
+          onNewRun={resetForNewRun}
+          onDeleteThread={(id) => void handleDeleteThread(id)}
+        />
+
+        <main className="min-w-0 flex-1 space-y-6 px-4 py-6 sm:px-6">
+          <div className="mx-auto w-full max-w-[1440px] space-y-6">
         <UploadPanel
           onStartSample={handleStartSample}
           onUploadFile={handleUploadFile}
@@ -704,7 +854,9 @@ export const App: React.FC = () => {
             )}
           </div>
         )}
-      </main>
+          </div>
+        </main>
+      </div>
 
       {/* Sticky HITL Approval & Export Bar */}
       {threadId && bidOpsState && (

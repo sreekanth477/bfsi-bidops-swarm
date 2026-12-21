@@ -107,11 +107,19 @@ export async function deleteThread(
 
 export async function startSampleRun(
   clientTermsRaw: string,
+  stopOnNoBid = false,
 ): Promise<RunResponse> {
   const terms = parseClientTerms(clientTermsRaw);
-  const payload: { sample: true; client_terms?: string[] } = { sample: true };
+  const payload: {
+    sample: true;
+    client_terms?: string[];
+    stop_on_no_bid?: boolean;
+  } = { sample: true };
   if (terms.length > 0) {
     payload.client_terms = terms;
+  }
+  if (stopOnNoBid) {
+    payload.stop_on_no_bid = true;
   }
   const res = await fetch('/api/rfp/run', {
     method: 'POST',
@@ -130,12 +138,16 @@ export async function startSampleRun(
 export async function startFileUploadRun(
   file: File,
   clientTermsRaw: string,
+  stopOnNoBid = false,
 ): Promise<RunResponse> {
   const form = new FormData();
   form.append('file', file);
   const trimmedTerms = parseClientTerms(clientTermsRaw).join(', ');
   if (trimmedTerms.length > 0) {
     form.append('client_terms', trimmedTerms);
+  }
+  if (stopOnNoBid) {
+    form.append('stop_on_no_bid', 'true');
   }
   const res = await fetch('/api/rfp/run', {
     method: 'POST',
@@ -199,9 +211,37 @@ export async function approveAndExport(
 
 export function getExportUrl(
   threadId: string,
-  format: 'xlsx' | 'docx',
+  format: 'xlsx' | 'docx' | 'clarifications',
 ): string {
   return `/api/rfp/export/${encodeURIComponent(threadId)}/${format}`;
+}
+
+export async function downloadClarifications(threadId: string): Promise<void> {
+  const url = getExportUrl(threadId, 'clarifications');
+  const res = await fetch(url, {
+    headers: withSessionHeaders({
+      Accept:
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res));
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get('content-disposition') ?? '';
+  const match = /filename="?([^";]+)"?/i.exec(cd);
+  const filename =
+    match?.[1]?.trim() || `prebid_clarifications_${threadId.slice(0, 12)}.xlsx`;
+
+  const objUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objUrl;
+  anchor.download = filename;
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objUrl), 1500);
 }
 
 export function formatPageRef(pageRef: string): string {

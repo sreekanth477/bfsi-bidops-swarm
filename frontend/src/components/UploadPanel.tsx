@@ -1,8 +1,12 @@
 import React, { useRef, useState } from 'react';
 
 interface UploadPanelProps {
-  onStartSample: (clientTerms: string) => Promise<void>;
-  onUploadFile: (file: File, clientTerms: string) => Promise<void>;
+  onStartSample: (clientTerms: string, stopOnNoBid: boolean) => Promise<void>;
+  onUploadFile: (
+    file: File,
+    clientTerms: string,
+    stopOnNoBid: boolean,
+  ) => Promise<void>;
   isSubmitting: boolean;
   hasActiveRun: boolean;
   error: string | null;
@@ -18,6 +22,7 @@ export const UploadPanel: React.FC<UploadPanelProps> = ({
   error,
 }) => {
   const [clientTerms, setClientTerms] = useState<string>('');
+  const [stopOnNoBid, setStopOnNoBid] = useState<boolean>(false);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [selectedFileName, setSelectedFileName] = useState<string | null>(null);
@@ -35,7 +40,7 @@ export const UploadPanel: React.FC<UploadPanelProps> = ({
       return;
     }
     setSelectedFileName(file.name);
-    await onUploadFile(file, clientTerms);
+    await onUploadFile(file, clientTerms, stopOnNoBid);
   };
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
@@ -77,7 +82,7 @@ export const UploadPanel: React.FC<UploadPanelProps> = ({
               type="button"
               data-testid="load-sample-btn"
               disabled={isSubmitting}
-              onClick={() => void onStartSample(clientTerms)}
+              onClick={() => void onStartSample(clientTerms, stopOnNoBid)}
               className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100 disabled:opacity-50"
             >
               {isSubmitting
@@ -213,6 +218,17 @@ export const UploadPanel: React.FC<UploadPanelProps> = ({
               account numbers, IFSC, PAN, Aadhaar, emails, phones &amp; pricing
               tables prior to model invocation.
             </p>
+            <label className="mt-2.5 inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
+              <input
+                type="checkbox"
+                data-testid="stop-on-nobid-checkbox"
+                checked={stopOnNoBid}
+                disabled={isSubmitting}
+                onChange={(e) => setStopOnNoBid(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+              />
+              <span>Auto-halt on NO-BID (save reasoning tokens)</span>
+            </label>
           </div>
 
           <div className="rounded-xl border border-indigo-100 bg-indigo-50/60 p-4">
@@ -228,13 +244,13 @@ export const UploadPanel: React.FC<UploadPanelProps> = ({
               type="button"
               data-testid="load-sample-btn"
               disabled={isSubmitting}
-              onClick={() => void onStartSample(clientTerms)}
+              onClick={() => void onStartSample(clientTerms, stopOnNoBid)}
               className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {isSubmitting ? (
                 <>
                   <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" />
-                  <span>Launching 4-Agent Swarm...</span>
+                  <span>Launching 5-Stage Swarm...</span>
                 </>
               ) : (
                 <>

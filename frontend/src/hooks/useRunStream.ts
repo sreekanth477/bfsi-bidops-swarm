@@ -13,6 +13,7 @@ export type WorkflowLifecycle =
   | 'running'
   | 'interrupted'
   | 'export_ready'
+  | 'halted_no_bid'
   | 'error';
 
 export interface StageState {
@@ -37,6 +38,14 @@ function createInitialStages(): Record<PipelineNodeName, StageState> {
   return {
     rfp_decomposer: {
       node: 'rfp_decomposer',
+      status: 'pending',
+      elapsedMs: null,
+      summary: {},
+      startedCount: 0,
+      completedCount: 0,
+    },
+    bid_qualifier: {
+      node: 'bid_qualifier',
       status: 'pending',
       elapsedMs: null,
       summary: {},
@@ -153,14 +162,31 @@ export function useRunStream(threadId: string | null): RunStreamResult {
             terminalReachedRef.current = true;
             stopPolling();
             es.close();
+            const haltedEarly = Boolean(
+              snap.status === 'completed' &&
+                snap.state.stop_on_no_bid &&
+                snap.state.go_no_go?.decision === 'NO_BID' &&
+                !snap.state.human_approved,
+            );
             setStages((prev) => {
               const updated = { ...prev };
               for (const stageName of PIPELINE_STAGES) {
                 const cur = updated[stageName];
-                updated[stageName] = {
-                  ...cur,
-                  status: 'completed',
-                };
+                if (
+                  haltedEarly &&
+                  stageName !== 'rfp_decomposer' &&
+                  stageName !== 'bid_qualifier'
+                ) {
+                  updated[stageName] = {
+                    ...cur,
+                    status: 'pending',
+                  };
+                } else {
+                  updated[stageName] = {
+                    ...cur,
+                    status: 'completed',
+                  };
+                }
               }
               return updated;
             });
@@ -169,7 +195,11 @@ export function useRunStream(threadId: string | null): RunStreamResult {
               setRevisionLoopCount(1);
             }
             setLifecycle(
-              snap.status === 'completed' ? 'export_ready' : 'interrupted',
+              haltedEarly
+                ? 'halted_no_bid'
+                : snap.status === 'completed'
+                  ? 'export_ready'
+                  : 'interrupted',
             );
           } else if (snap.status === 'error') {
             terminalReachedRef.current = true;
@@ -248,7 +278,10 @@ export function useRunStream(threadId: string | null): RunStreamResult {
           let nextStatus: StageVisualStatus = cur.status;
           if (parsed.status === 'started') {
             nextStatus = 'running';
-          } else if (parsed.status === 'completed') {
+          } else if (
+            parsed.status === 'completed' ||
+            parsed.status === 'halted_no_bid'
+          ) {
             nextStatus = 'completed';
           } else if (parsed.status === 'error') {
             nextStatus = 'error';
@@ -286,6 +319,11 @@ export function useRunStream(threadId: string | null): RunStreamResult {
         stopPolling();
         es.close();
         setLifecycle('export_ready');
+      } else if (parsed.status === 'halted_no_bid') {
+        terminalReachedRef.current = true;
+        stopPolling();
+        es.close();
+        setLifecycle('halted_no_bid');
       } else if (parsed.status === 'error') {
         terminalReachedRef.current = true;
         stopPolling();

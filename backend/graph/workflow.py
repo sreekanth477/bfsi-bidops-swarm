@@ -13,6 +13,7 @@ from langgraph.graph import END, START, StateGraph
 
 from backend.graph.nodes import (
     EventSink,
+    bid_qualifier,
     export,
     fit_gap_agent,
     human_review,
@@ -31,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 NODE_ORDER: list[str] = [
     "rfp_decomposer",
+    "bid_qualifier",
     "fit_gap_agent",
     "safe_architect",
     "red_team_reviewer",
@@ -51,11 +53,15 @@ def make_checkpointer(db_path: str | Path) -> SqliteSaver:
     serde = JsonPlusSerializer(
         allowed_msgpack_modules=[
             ("backend.graph.state", "BidOpsState"),
+            ("backend.graph.state", "BidQualificationOutput"),
             ("backend.graph.state", "Citation"),
+            ("backend.graph.state", "ClarificationQuestion"),
             ("backend.graph.state", "Epic"),
             ("backend.graph.state", "FitGapAssessment"),
             ("backend.graph.state", "FitGapItem"),
             ("backend.graph.state", "FitScore"),
+            ("backend.graph.state", "GoNoGoAssessment"),
+            ("backend.graph.state", "GoNoGoDimension"),
             ("backend.graph.state", "KBChunk"),
             ("backend.graph.state", "RedTeamReport"),
             ("backend.graph.state", "RequirementItem"),
@@ -91,6 +97,19 @@ def _compose_sink(
     return _fan_out
 
 
+def _route_after_qualifier(
+    state: BidOpsState | dict[str, Any],
+) -> Literal["fit_gap_agent", "__end__"]:
+    bid_state = state if isinstance(state, BidOpsState) else BidOpsState.model_validate(state)
+    if (
+        bid_state.stop_on_no_bid
+        and bid_state.go_no_go is not None
+        and bid_state.go_no_go.decision == "NO_BID"
+    ):
+        return END
+    return "fit_gap_agent"
+
+
 def _route_after_red_team(
     state: BidOpsState | dict[str, Any],
 ) -> Literal["safe_architect", "human_review"]:
@@ -117,6 +136,9 @@ def build_graph(
     def _decomposer_node(state: BidOpsState) -> dict[str, Any]:
         return rfp_decomposer(state, llm=llm, event_sink=sink)
 
+    def _qualifier_node(state: BidOpsState) -> dict[str, Any]:
+        return bid_qualifier(state, llm=llm, event_sink=sink)
+
     def _fit_gap_node(state: BidOpsState) -> dict[str, Any]:
         return fit_gap_agent(state, kb_client=kb_client, llm=llm, event_sink=sink)
 
@@ -134,6 +156,7 @@ def build_graph(
 
     builder = StateGraph(BidOpsState)
     builder.add_node("rfp_decomposer", _decomposer_node)
+    builder.add_node("bid_qualifier", _qualifier_node)
     builder.add_node("fit_gap_agent", _fit_gap_node)
     builder.add_node("safe_architect", _safe_node)
     builder.add_node("red_team_reviewer", _red_team_node)
@@ -141,7 +164,15 @@ def build_graph(
     builder.add_node("export", _export_node)
 
     builder.add_edge(START, "rfp_decomposer")
-    builder.add_edge("rfp_decomposer", "fit_gap_agent")
+    builder.add_edge("rfp_decomposer", "bid_qualifier")
+    builder.add_conditional_edges(
+        "bid_qualifier",
+        _route_after_qualifier,
+        {
+            "fit_gap_agent": "fit_gap_agent",
+            END: END,
+        },
+    )
     builder.add_edge("fit_gap_agent", "safe_architect")
     builder.add_edge("safe_architect", "red_team_reviewer")
     builder.add_conditional_edges(

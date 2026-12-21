@@ -1,6 +1,10 @@
 import React from 'react';
 import { formatRelativeTime } from '../api';
-import type { RunHistoryStatus, ThreadSummary } from '../types';
+import type {
+  GoNoGoDecision,
+  RunHistoryStatus,
+  ThreadSummary,
+} from '../types';
 
 interface ThreadHistorySidebarProps {
   threads: ThreadSummary[];
@@ -44,6 +48,24 @@ const STATUS_META: Record<
     label: 'Error',
     badgeClass: 'bg-rose-50 text-rose-800 ring-1 ring-rose-200',
     dotClass: 'bg-rose-500',
+  },
+};
+
+const GONOGO_SIDEBAR_BADGE: Record<
+  GoNoGoDecision,
+  { label: string; className: string }
+> = {
+  BID: {
+    label: 'BID',
+    className: 'bg-emerald-100 text-emerald-900 ring-1 ring-emerald-300',
+  },
+  BID_WITH_PARTNER: {
+    label: 'PARTNER',
+    className: 'bg-amber-100 text-amber-900 ring-1 ring-amber-300',
+  },
+  NO_BID: {
+    label: 'NO-BID',
+    className: 'bg-rose-100 text-rose-900 ring-1 ring-rose-300',
   },
 };
 
@@ -274,8 +296,17 @@ export const ThreadHistorySidebar: React.FC<ThreadHistorySidebarProps> = ({
                   </span>
                 </div>
 
-                {/* Row 3: Requirement count + critical risks + estimated_usd badge */}
+                {/* Row 3: Go/No-Go decision + Requirement count + critical risks + estimated_usd badge */}
                 <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px]">
+                  {t.go_no_go_decision &&
+                    GONOGO_SIDEBAR_BADGE[t.go_no_go_decision] && (
+                      <span
+                        data-testid={`thread-gonogo-${t.thread_id}`}
+                        className={`rounded px-1.5 py-0.5 font-extrabold tracking-wide ${GONOGO_SIDEBAR_BADGE[t.go_no_go_decision].className}`}
+                      >
+                        {GONOGO_SIDEBAR_BADGE[t.go_no_go_decision].label}
+                      </span>
+                    )}
                   <span className="rounded bg-slate-100 px-1.5 py-0.5 font-medium text-slate-700">
                     {t.requirement_count} reqs
                   </span>

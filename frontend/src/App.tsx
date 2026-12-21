@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   approveAndExport,
   deleteThread,
+  downloadClarifications,
   fetchHealth,
   fetchThreads,
   fetchThreadState,
@@ -12,10 +13,12 @@ import {
 import { ApproveBar } from './components/ApproveBar';
 import { ArchitecturePreview } from './components/ArchitecturePreview';
 import { CitationDrawer } from './components/CitationDrawer';
+import { ClarificationsPanel } from './components/ClarificationsPanel';
 import {
   FitGapTable,
   type LocalRowDraft,
 } from './components/FitGapTable';
+import { GoNoGoCard } from './components/GoNoGoCard';
 import { Header } from './components/Header';
 import { PiBacklog } from './components/PiBacklog';
 import { PipelineTracker } from './components/PipelineTracker';
@@ -79,7 +82,12 @@ function syncThreadInUrl(id: string | null) {
   }
 }
 
-type WorkbenchTab = 'overview' | 'fitgap' | 'architecture' | 'risks';
+type WorkbenchTab =
+  | 'overview'
+  | 'fitgap'
+  | 'clarifications'
+  | 'architecture'
+  | 'risks';
 
 function normalizeExportUrl(
   threadId: string,
@@ -147,6 +155,10 @@ export const App: React.FC = () => {
 
   const [isApproving, setIsApproving] = useState<boolean>(false);
   const [approveError, setApproveError] = useState<string | null>(null);
+  const [isDownloadingClarifications, setIsDownloadingClarifications] =
+    useState<boolean>(false);
+  const [clarificationsDownloadError, setClarificationsDownloadError] =
+    useState<string | null>(null);
   const [exportUrls, setExportUrls] = useState<{
     xlsx: string;
     docx: string;
@@ -268,7 +280,15 @@ export const App: React.FC = () => {
         }
         setBidOpsState(snap.state);
         syncDraftsFromState(snap.state, preserveDirty);
-        if (snap.state.human_approved || snap.status === 'completed') {
+        const haltedNoBid = Boolean(
+          snap.state.stop_on_no_bid &&
+            snap.state.go_no_go?.decision === 'NO_BID' &&
+            !snap.state.human_approved,
+        );
+        if (
+          !haltedNoBid &&
+          (snap.state.human_approved || snap.status === 'completed')
+        ) {
           setExportUrls({
             xlsx: normalizeExportUrl(id, 'xlsx', snap.state.exports?.xlsx),
             docx: normalizeExportUrl(id, 'docx', snap.state.exports?.docx),
@@ -295,10 +315,14 @@ export const App: React.FC = () => {
     void loadStateForThread(threadId, false);
   }, [threadId, loadStateForThread]);
 
-  // Refresh /api/rfp/state/{id} and sidebar list when SSE stream reaches interrupted or export_ready
+  // Refresh /api/rfp/state/{id} and sidebar list when SSE stream reaches terminal state
   useEffect(() => {
     if (!threadId) return;
-    if (lifecycle === 'interrupted' || lifecycle === 'export_ready') {
+    if (
+      lifecycle === 'interrupted' ||
+      lifecycle === 'export_ready' ||
+      lifecycle === 'halted_no_bid'
+    ) {
       void loadStateForThread(threadId, lifecycle === 'interrupted');
       void refreshRecentThreads();
     }
@@ -380,35 +404,8 @@ export const App: React.FC = () => {
     [threadId, refreshRecentThreads, resetForNewRun],
   );
 
-  const handleStartSample = useCallback(async (clientTerms: string) => {
-    setIsStartingRun(true);
-    setStartError(null);
-    setBidOpsState(null);
-    setBackendStatus(null);
-    setDrafts({});
-    setExportUrls(null);
-    setApproveError(null);
-    setInspectedTarget(null);
-    setActiveTab('overview');
-
-      try {
-        const res = await startSampleRun(clientTerms);
-        initialResolvedRef.current = true;
-        setThreadId(res.thread_id);
-        void refreshRecentThreads();
-      } catch (err) {
-      setStartError(
-        err instanceof Error
-          ? err.message
-          : 'Failed to start sample RFP run.',
-      );
-    } finally {
-      setIsStartingRun(false);
-    }
-  }, [refreshRecentThreads]);
-
-  const handleUploadFile = useCallback(
-    async (file: File, clientTerms: string) => {
+  const handleStartSample = useCallback(
+    async (clientTerms: string, stopOnNoBid = false) => {
       setIsStartingRun(true);
       setStartError(null);
       setBidOpsState(null);
@@ -416,11 +413,43 @@ export const App: React.FC = () => {
       setDrafts({});
       setExportUrls(null);
       setApproveError(null);
+      setClarificationsDownloadError(null);
       setInspectedTarget(null);
       setActiveTab('overview');
 
       try {
-        const res = await startFileUploadRun(file, clientTerms);
+        const res = await startSampleRun(clientTerms, stopOnNoBid);
+        initialResolvedRef.current = true;
+        setThreadId(res.thread_id);
+        void refreshRecentThreads();
+      } catch (err) {
+        setStartError(
+          err instanceof Error
+            ? err.message
+            : 'Failed to start sample RFP run.',
+        );
+      } finally {
+        setIsStartingRun(false);
+      }
+    },
+    [refreshRecentThreads],
+  );
+
+  const handleUploadFile = useCallback(
+    async (file: File, clientTerms: string, stopOnNoBid = false) => {
+      setIsStartingRun(true);
+      setStartError(null);
+      setBidOpsState(null);
+      setBackendStatus(null);
+      setDrafts({});
+      setExportUrls(null);
+      setApproveError(null);
+      setClarificationsDownloadError(null);
+      setInspectedTarget(null);
+      setActiveTab('overview');
+
+      try {
+        const res = await startFileUploadRun(file, clientTerms, stopOnNoBid);
         initialResolvedRef.current = true;
         setThreadId(res.thread_id);
         void refreshRecentThreads();
@@ -484,11 +513,35 @@ export const App: React.FC = () => {
     return edits;
   }, [bidOpsState, drafts]);
 
+  const isHaltedNoBid = Boolean(
+    bidOpsState?.stop_on_no_bid &&
+      bidOpsState?.go_no_go?.decision === 'NO_BID' &&
+      !bidOpsState?.human_approved,
+  );
+
   const isApproved =
-    Boolean(bidOpsState?.human_approved) ||
-    backendStatus === 'completed' ||
-    lifecycle === 'export_ready' ||
-    exportUrls !== null;
+    !isHaltedNoBid &&
+    (Boolean(bidOpsState?.human_approved) ||
+      backendStatus === 'completed' ||
+      lifecycle === 'export_ready' ||
+      exportUrls !== null);
+
+  const handleDownloadClarifications = useCallback(async () => {
+    if (!threadId) return;
+    setIsDownloadingClarifications(true);
+    setClarificationsDownloadError(null);
+    try {
+      await downloadClarifications(threadId);
+    } catch (err) {
+      setClarificationsDownloadError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to download pre-bid clarifications workbook.',
+      );
+    } finally {
+      setIsDownloadingClarifications(false);
+    }
+  }, [threadId]);
 
   const handleApproveAndExport = useCallback(async () => {
     if (!threadId || isApproved) return;
@@ -640,6 +693,7 @@ export const App: React.FC = () => {
             revisionLoopCount={revisionLoopCount}
             stateRevisionCount={bidOpsState?.revision_count}
             backendStatus={backendStatus}
+            isHaltedNoBid={isHaltedNoBid}
             errorMessage={errorMessage}
           />
         )}
@@ -768,6 +822,28 @@ export const App: React.FC = () => {
               </div>
             </div>
 
+            {/* Go / No-Go Executive Qualification Scorecard */}
+            {bidOpsState.go_no_go && (
+              <GoNoGoCard
+                assessment={bidOpsState.go_no_go}
+                requirements={bidOpsState.requirements}
+                clarificationCount={
+                  bidOpsState.clarification_questions?.length ?? 0
+                }
+                blockerQuestionCount={
+                  (bidOpsState.clarification_questions ?? []).filter(
+                    (q) => q.priority === 'Blocker',
+                  ).length
+                }
+                isDownloadingClarifications={isDownloadingClarifications}
+                onDownloadClarifications={() =>
+                  void handleDownloadClarifications()
+                }
+                onOpenClarificationsTab={() => setActiveTab('clarifications')}
+                onInspectCitation={handleInspectPlainCitation}
+              />
+            )}
+
             {/* Section View Switcher (Default: All / Overview) */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-2">
               <nav
@@ -782,6 +858,10 @@ export const App: React.FC = () => {
                       label: `Fit-Gap Matrix (${bidOpsState.fit_gap.length})`,
                     },
                     {
+                      id: 'clarifications',
+                      label: `Pre-Bid Q&A (${bidOpsState.clarification_questions?.length ?? 0})`,
+                    },
+                    {
                       id: 'architecture',
                       label: `Architecture & SAFe PI (${bidOpsState.safe_plan?.epics.length ?? 0} Epics)`,
                     },
@@ -794,6 +874,7 @@ export const App: React.FC = () => {
                   <button
                     key={tab.id}
                     type="button"
+                    data-testid={`tab-${tab.id}`}
                     onClick={() => setActiveTab(tab.id)}
                     className={`rounded-lg px-3.5 py-2 text-xs font-bold transition ${
                       activeTab === tab.id
@@ -824,6 +905,18 @@ export const App: React.FC = () => {
                 onInspectCitation={setInspectedTarget}
               />
             )}
+
+            {/* Pre-Bid Clarification Questions Panel */}
+            {(activeTab === 'overview' || activeTab === 'clarifications') &&
+              (bidOpsState.clarification_questions?.length ?? 0) > 0 && (
+                <ClarificationsPanel
+                  questions={bidOpsState.clarification_questions ?? []}
+                  isDownloading={isDownloadingClarifications}
+                  downloadError={clarificationsDownloadError}
+                  onDownload={() => void handleDownloadClarifications()}
+                  onInspectCitation={handleInspectPlainCitation}
+                />
+              )}
 
             {/* Architecture + SAFe PI Backlog */}
             {(activeTab === 'overview' || activeTab === 'architecture') &&
@@ -859,7 +952,7 @@ export const App: React.FC = () => {
       </div>
 
       {/* Sticky HITL Approval & Export Bar */}
-      {threadId && bidOpsState && (
+      {threadId && bidOpsState && !isHaltedNoBid && (
         <ApproveBar
           threadId={threadId}
           pendingEditCount={pendingEdits.length}

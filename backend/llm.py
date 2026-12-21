@@ -16,10 +16,14 @@ from typing import Any, Literal, Protocol, TypeVar
 from pydantic import BaseModel
 
 from backend.graph.state import (
+    BidQualificationOutput,
     Citation,
+    ClarificationQuestion,
     Epic,
     FitGapAssessment,
     FitScore,
+    GoNoGoAssessment,
+    GoNoGoDimension,
     RedTeamReport,
     RequirementItem,
     RequirementList,
@@ -175,6 +179,8 @@ class MockLLM:
         ctx = context or {}
         if schema is RequirementList or task == "decompose":
             return self._decompose(prompt, ctx)  # type: ignore[return-value]
+        if schema is BidQualificationOutput or task == "qualify":
+            return self._qualify(prompt, ctx)  # type: ignore[return-value]
         if schema is FitGapAssessment or task == "fit_gap":
             return self._fit_gap(prompt, ctx)  # type: ignore[return-value]
         if schema is SafePlan or task == "safe":
@@ -234,6 +240,246 @@ class MockLLM:
                     )
 
         return RequirementList(requirements=found)
+
+    def _qualify(self, prompt: MaskedText, ctx: dict[str, Any]) -> BidQualificationOutput:
+        raw_reqs = ctx.get("requirements") or []
+        reqs = [RequirementItem.model_validate(r) for r in raw_reqs]
+        if not reqs:
+            reqs = [
+                RequirementItem(
+                    req_id="TF-001",
+                    category="Trade Finance",
+                    mandatory=True,
+                    summary="Core trade finance platform baseline",
+                    page_ref="1",
+                )
+            ]
+
+        def _find_reqs(keywords: tuple[str, ...], fallback_idx: int = 0) -> list[RequirementItem]:
+            matched = [
+                r
+                for r in reqs
+                if any(kw in f"{r.category} {r.summary}".lower() for kw in keywords)
+            ]
+            if matched:
+                return matched
+            return [reqs[min(fallback_idx, len(reqs) - 1)]]
+
+        blob = (" ".join(f"{r.category} {r.summary}" for r in reqs) + " " + str(prompt)).lower()
+        is_no_bid = any(
+            trig in blob
+            for trig in (
+                "no_bid_trigger",
+                "no-bid-trigger",
+                "unlicensed crypto custody",
+                "offshore-only data residency prohibiting india",
+                "zero cots allowed full mainframe assembler",
+            )
+        )
+
+        r_trade = _find_reqs(("letter of credit", "lc", "guarantee", "bg", "collection", "scf"), 0)
+        r_reg = _find_reqs(("edpms", "idpms", "residency", "localization", "localisation", "kyc", "aml", "sanctions"), min(1, len(reqs) - 1))
+        r_iso = _find_reqs(("iso 20022", "pacs", "camt", "swift", "mt700", "cbpr"), min(2, len(reqs) - 1))
+        r_api_dr = _find_reqs(("open api", "fapi", "oauth", "rpo", "rto", "disaster recovery", "audit", "encryption"), min(3, len(reqs) - 1))
+        r_mig_cbs = _find_reqs(("migration", "core banking", "cbs", "legacy", "cutover"), len(reqs) - 1)
+
+        if is_no_bid:
+            blocker_req = reqs[0]
+            dims = [
+                GoNoGoDimension(
+                    name="Domain Fit",
+                    score=25,
+                    weight=0.25,
+                    rationale=f"Mandatory scope in {blocker_req.req_id} conflicts with approved BFSI product and risk appetite.",
+                    evidence_refs=[r.req_id for r in r_trade[:2]],
+                ),
+                GoNoGoDimension(
+                    name="Regulatory Feasibility",
+                    score=15,
+                    weight=0.25,
+                    rationale=f"Unresolvable regulatory compliance conflict detected in {r_reg[0].req_id} (p.{r_reg[0].page_ref}).",
+                    evidence_refs=[r.req_id for r in r_reg[:2]],
+                ),
+                GoNoGoDimension(
+                    name="COTS Coverage",
+                    score=20,
+                    weight=0.20,
+                    rationale="Standard COTS banking platforms (Finastra, Temenos, Finacle) lack baseline coverage for requested mandate.",
+                    evidence_refs=[r.req_id for r in r_trade[:1]],
+                ),
+                GoNoGoDimension(
+                    name="Timeline Realism",
+                    score=30,
+                    weight=0.15,
+                    rationale="Bespoke greenfield build and regulatory approvals cannot meet stated cutover window.",
+                    evidence_refs=[r.req_id for r in r_mig_cbs[:1]],
+                ),
+                GoNoGoDimension(
+                    name="Delivery Risk",
+                    score=20,
+                    weight=0.15,
+                    rationale="High commercial and statutory penalty exposure without defensible COTS baseline.",
+                    evidence_refs=[r.req_id for r in r_mig_cbs[:1]],
+                ),
+            ]
+            comp = round(sum(d.score * d.weight for d in dims), 1)
+            gng = GoNoGoAssessment(
+                decision="NO_BID",
+                composite_score=comp,
+                dimensions=dims,
+                mandatory_blockers=[
+                    f"{blocker_req.req_id} (p.{blocker_req.page_ref}): Mandatory non-compliant / out-of-appetite scope blocks bid progression."
+                ],
+                executive_rationale=(
+                    f"Recommend NO-BID (composite {comp}/100): mandatory blocker in {blocker_req.req_id} "
+                    "falls outside regulatory/COTS feasibility thresholds."
+                ),
+                estimated_effort_tier="Mega",
+            )
+        else:
+            has_edpms_or_legacy = any(
+                k in blob for k in ("edpms", "idpms", "migration", "core banking", "cbs", "fiu-ind")
+            )
+            decision = "BID_WITH_PARTNER" if has_edpms_or_legacy else "BID"
+            dims = [
+                GoNoGoDimension(
+                    name="Domain Fit",
+                    score=88,
+                    weight=0.25,
+                    rationale=(
+                        "Core documentary trade instruments (UCP 600 LCs, URDG 758 BGs, URC 522 collections, SCF) "
+                        "align directly with tier-1 COTS trade finance accelerators."
+                    ),
+                    evidence_refs=[r.req_id for r in r_trade[:3]],
+                ),
+                GoNoGoDimension(
+                    name="Regulatory Feasibility",
+                    score=76,
+                    weight=0.25,
+                    rationale=(
+                        "RBI 2018 India data residency, CKYCR/sanctions, and 10-year audit mandates are feasible in "
+                        "AWS Mumbai/Hyderabad, while EDPMS/IDPMS XML knock-off requires localized SI adapter build."
+                    ),
+                    evidence_refs=[r.req_id for r in r_reg[:3]],
+                ),
+                GoNoGoDimension(
+                    name="COTS Coverage",
+                    score=80,
+                    weight=0.20,
+                    rationale=(
+                        "~67% of requirements map to Out-of-Box or Configurable capabilities across Finastra, Temenos, "
+                        "Finacle, and AWS; statutory feeds and legacy migration require custom connectors."
+                    ),
+                    evidence_refs=[r.req_id for r in (r_trade[:1] + r_iso[:1] + r_api_dr[:1])],
+                ),
+                GoNoGoDimension(
+                    name="Timeline Realism",
+                    score=72,
+                    weight=0.15,
+                    rationale=(
+                        "3-PI SAFe roadmap (~16 sprints) is achievable provided 2 UAT waves and 2 weekend cutover "
+                        "dress rehearsals are ring-fenced with frozen legacy CBS interface specs."
+                    ),
+                    evidence_refs=[r.req_id for r in r_mig_cbs[:2]],
+                ),
+                GoNoGoDimension(
+                    name="Delivery Risk",
+                    score=70,
+                    weight=0.15,
+                    rationale=(
+                        "Primary delivery risk sits in penny-reconciled migration of unliquidated EDPMS/IDPMS bills "
+                        "and real-time CBS limit/GL integration latency."
+                    ),
+                    evidence_refs=[r.req_id for r in r_mig_cbs[:2]],
+                ),
+            ]
+            comp = round(sum(d.score * d.weight for d in dims), 1)
+            effort_tier = "Large" if len(reqs) >= 10 else "Medium"
+            gng = GoNoGoAssessment(
+                decision=decision,  # type: ignore[arg-type]
+                composite_score=comp,
+                dimensions=dims,
+                mandatory_blockers=[],
+                executive_rationale=(
+                    f"Recommend {decision.replace('_', ' ')} (composite {comp}/100): strong COTS core coverage for "
+                    "documentary trade and ISO 20022 coexistence, paired with an India SI localization partner for "
+                    "RBI EDPMS/IDPMS statutory adapters and reconciled legacy CBS migration."
+                ),
+                estimated_effort_tier=effort_tier,  # type: ignore[arg-type]
+            )
+
+        # Build 6-7 grounded pre-bid clarification questions mapped strictly to parsed (req_id, page_ref).
+        q_specs: list[tuple[RequirementItem, str, str, str, str]] = [
+            (
+                r_trade[0],
+                "High",
+                "Peak daily LC/BG issuance volumes, concurrent trade operations users, and document page counts for OCR/workflow sizing are unspecified.",
+                "Please confirm peak hourly/daily transaction volumes (LCs, BGs, collections), concurrent back-office + corporate portal users, and whether AI/OCR document checking is in Phase-1 scope.",
+                "Directly drives COTS license tiering, compute autoscaling sizing, and optional IDP/OCR partner licensing.",
+            ),
+            (
+                r_iso[0],
+                "High",
+                "Exact SWIFT CBPR+ usage guideline release and target ISO 20022 MX versions for pacs.008, pacs.009, and camt.053 are not pinned.",
+                "Which SWIFT CBPR+ / RBI RTGS ISO 20022 schema release version must be certified at go-live, and is an enterprise MT-MX translation hub already deployed or within bidder scope?",
+                "Determines whether native COTS MX adapters suffice or a dedicated CBPR+ coexistence translation layer must be scoped in PI-1.",
+            ),
+            (
+                r_reg[0],
+                "Blocker",
+                "Integration mechanism with RBI EDPMS/IDPMS and Customs ICEGATE (direct AD bank SFTP gateway vs existing regulatory middleware) is ambiguous.",
+                "Does the Bank submit EDPMS/IDPMS XML returns directly to RBI's secured gateway or via an existing regulatory reporting hub, and what is the current count of unliquidated Shipping Bills / BOEs?",
+                "Materially impacts custom statutory adapter effort (25-45 SP), historical exception remediation scope, and UAT statutory sign-off timeline.",
+            ),
+            (
+                r_reg[-1],
+                "Blocker",
+                "Cloud landing zone maturity and FIPS 140-2/3 HSM custody model (AWS CloudHSM dedicated cluster vs AWS KMS CMK) in India regions are not specified.",
+                "Does the Bank have an RBI-compliant AWS India landing zone (ap-south-1 / ap-south-2) with Direct Connect in place, and does Infosec mandate dedicated CloudHSM or KMS Customer Managed Keys?",
+                "Dedicated CloudHSM clusters and new MPLS/Direct Connect provisioning add 6-8 weeks of lead time and recurring infrastructure cost.",
+            ),
+            (
+                r_api_dr[0],
+                "Medium",
+                "Corporate ERP connectivity protocols (REST/JSON FAPI 2.0 only vs legacy host-to-host SFTP/pain.001 batch files) and peak API rate limits are unstated.",
+                "Beyond FAPI 2.0 Open APIs, how many anchor corporate ERPs require host-to-host SFTP batch integration at launch, and is an existing API Gateway / IdP available for OAuth2 consent?",
+                "Affects API Gateway licensing, corporate onboarding waves, and external penetration testing (VAPT) scope.",
+            ),
+            (
+                r_mig_cbs[0],
+                "Blocker",
+                "Legacy data quality, archive format of 5-year closed contracts, and permitted weekend cutover blackout window are not defined.",
+                "Are the 5 years of closed trade history required inside the active COTS transactional schema or an India-resident read-only audit store, and what maximum weekend cutover window (hours) is approved?",
+                "Migrating 5 years of closed contracts into live COTS tables vs an archival audit store changes PI-3 migration effort by 30-40%.",
+            ),
+            (
+                r_mig_cbs[-1],
+                "High",
+                "Legacy Core Banking System (CBS) and Treasury FX integration transport (synchronous REST/ISO 8583 vs MQ/SOAP) and latency SLAs are unspecified.",
+                "Please share the interface protocol (REST, SOAP, ISO 8583, IBM MQ) and P95 response-time SLA of the legacy CBS for real-time limit earmarking, CASA accounting, and FX rate booking.",
+                "Synchronous legacy mainframes/CBS without idempotent APIs require an anti-corruption queuing adapter (+1.3x integration multiplier).",
+            ),
+        ]
+
+        questions: list[ClarificationQuestion] = []
+        for idx, (req_item, prio, amb, prop_q, impact) in enumerate(q_specs, start=1):
+            questions.append(
+                ClarificationQuestion(
+                    q_id=f"CQ-{idx:02d}",
+                    req_id=req_item.req_id,
+                    page_ref=req_item.page_ref,
+                    category=req_item.category,
+                    priority=prio,  # type: ignore[arg-type]
+                    ambiguity_detected=amb,
+                    proposed_question=prop_q,
+                    impact_if_unanswered=impact,
+                )
+            )
+
+        return BidQualificationOutput(
+            go_no_go=gng,
+            clarification_questions=questions,
+        )
 
     def _fit_gap(self, prompt: MaskedText, ctx: dict[str, Any]) -> FitGapAssessment:
         req_dict = ctx.get("requirement") or {}

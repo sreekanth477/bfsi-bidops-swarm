@@ -42,9 +42,30 @@ def validate(state: BidOpsState) -> list[str]:
                     f"{owner}: reference_chunk_id '{chunk_id}' not found in state.kb_evidence"
                 )
 
-    for req in state.requirements:
-        if req.req_id not in covered_reqs:
-            flags.append(f"Requirement[{req.req_id}]: missing Fit-Gap assessment entry")
+    halted_early_no_bid = bool(
+        state.stop_on_no_bid
+        and state.go_no_go is not None
+        and state.go_no_go.decision == "NO_BID"
+        and not state.fit_gap
+    )
+
+    if state.go_no_go is not None:
+        for dim in state.go_no_go.dimensions:
+            d_owner = f"GoNoGo[{dim.name}]"
+            for ref_id in dim.evidence_refs:
+                if ref_id not in req_map:
+                    flags.append(
+                        f"{d_owner}: cites unknown req_id '{ref_id}' (not in parsed requirements)"
+                    )
+
+    for cq in state.clarification_questions:
+        cq_owner = f"Clarification[{cq.q_id}]"
+        _verify_citation(cq_owner, cq.citation)
+
+    if not halted_early_no_bid:
+        for req in state.requirements:
+            if req.req_id not in covered_reqs:
+                flags.append(f"Requirement[{req.req_id}]: missing Fit-Gap assessment entry")
 
     if state.safe_plan is not None:
         for epic in state.safe_plan.epics:

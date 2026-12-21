@@ -91,6 +91,38 @@ export interface RiskItem {
   citations: Citation[];
 }
 
+export type GoNoGoDecision = 'BID' | 'BID_WITH_PARTNER' | 'NO_BID';
+export type EffortTier = 'Small' | 'Medium' | 'Large' | 'Mega';
+export type ClarificationPriority = 'Blocker' | 'High' | 'Medium';
+
+export interface GoNoGoDimension {
+  name: string;
+  score: number;
+  weight: number;
+  rationale: string;
+  evidence_refs: string[];
+}
+
+export interface GoNoGoAssessment {
+  decision: GoNoGoDecision;
+  composite_score: number;
+  dimensions: GoNoGoDimension[];
+  mandatory_blockers: string[];
+  executive_rationale: string;
+  estimated_effort_tier: EffortTier;
+}
+
+export interface ClarificationQuestion {
+  q_id: string;
+  req_id: string;
+  page_ref: string;
+  category: string;
+  priority: ClarificationPriority;
+  ambiguity_detected: string;
+  proposed_question: string;
+  impact_if_unanswered: string;
+}
+
 export interface FitGapEdit {
   req_id: string;
   score?: FitScore | null;
@@ -105,6 +137,7 @@ export interface ApprovalPayload {
 export interface RunRequest {
   sample: boolean;
   client_terms?: string[];
+  stop_on_no_bid?: boolean;
 }
 
 export interface RunResponse {
@@ -116,7 +149,8 @@ export type StepStatus =
   | 'completed'
   | 'interrupted'
   | 'error'
-  | 'export_ready';
+  | 'export_ready'
+  | 'halted_no_bid';
 
 export interface StepEvent {
   thread_id: string;
@@ -145,6 +179,9 @@ export interface BidOpsState {
   ingestion_warnings?: string[];
   token_usage?: TokenUsageSummary;
   requirements: RequirementItem[];
+  go_no_go?: GoNoGoAssessment | null;
+  clarification_questions?: ClarificationQuestion[];
+  stop_on_no_bid?: boolean;
   fit_gap: FitGapItem[];
   kb_evidence: Record<string, KBChunk>;
   safe_plan: SafePlan | null;
@@ -203,12 +240,15 @@ export interface ThreadSummary {
   critical_risk_count: number;
   estimated_usd: number;
   is_seeded_demo: boolean;
+  go_no_go_decision?: GoNoGoDecision | null;
+  clarification_count?: number;
   created_at: string;
   updated_at: string;
 }
 
 export const PIPELINE_STAGES = [
   'rfp_decomposer',
+  'bid_qualifier',
   'fit_gap_agent',
   'safe_architect',
   'red_team_reviewer',

@@ -156,6 +156,61 @@ class RedTeamReport(BaseModel):
     risks: list[RiskItem]
 
 
+# --------------------------------------------------------------------------- Go / No-Go & Pre-Bid Clarifications
+
+
+GoNoGoDecision = Literal["BID", "BID_WITH_PARTNER", "NO_BID"]
+EffortTier = Literal["Small", "Medium", "Large", "Mega"]
+ClarificationPriority = Literal["Blocker", "High", "Medium"]
+
+GONOGO_DIMENSION_WEIGHTS: tuple[tuple[str, float], ...] = (
+    ("Domain Fit", 0.25),
+    ("Regulatory Feasibility", 0.25),
+    ("COTS Coverage", 0.20),
+    ("Timeline Realism", 0.15),
+    ("Delivery Risk", 0.15),
+)
+
+
+class GoNoGoDimension(BaseModel):
+    name: str = Field(min_length=1)
+    score: int = Field(ge=0, le=100)
+    weight: float = Field(ge=0.0, le=1.0)
+    rationale: str = Field(min_length=1)
+    evidence_refs: list[str] = Field(default_factory=list)
+
+
+class GoNoGoAssessment(BaseModel):
+    decision: GoNoGoDecision
+    composite_score: float = Field(ge=0.0, le=100.0)
+    dimensions: list[GoNoGoDimension] = Field(min_length=1)
+    mandatory_blockers: list[str] = Field(default_factory=list)
+    executive_rationale: str = Field(min_length=1)
+    estimated_effort_tier: EffortTier
+
+
+class ClarificationQuestion(BaseModel):
+    q_id: str = Field(min_length=1)
+    req_id: str = Field(pattern=REQ_ID_PATTERN)
+    page_ref: str = Field(min_length=1)
+    category: str = Field(min_length=1)
+    priority: ClarificationPriority
+    ambiguity_detected: str = Field(min_length=1)
+    proposed_question: str = Field(min_length=1)
+    impact_if_unanswered: str = Field(min_length=1)
+
+    @property
+    def citation(self) -> Citation:
+        return Citation(req_id=self.req_id, page_ref=self.page_ref)
+
+
+class BidQualificationOutput(BaseModel):
+    """Structured LLM output for Node 0 (`bid_qualifier`)."""
+
+    go_no_go: GoNoGoAssessment
+    clarification_questions: list[ClarificationQuestion] = Field(default_factory=list)
+
+
 # --------------------------------------------------------------------------- HITL / API
 
 
@@ -173,13 +228,21 @@ class ApprovalPayload(BaseModel):
 class RunRequest(BaseModel):
     sample: bool = False
     client_terms: list[str] = Field(default_factory=list)
+    stop_on_no_bid: bool = False
 
 
 class RunResponse(BaseModel):
     thread_id: str
 
 
-StepStatus = Literal["started", "completed", "interrupted", "error", "export_ready"]
+StepStatus = Literal[
+    "started",
+    "completed",
+    "interrupted",
+    "error",
+    "export_ready",
+    "halted_no_bid",
+]
 
 
 class StepEvent(BaseModel):
@@ -203,6 +266,9 @@ class BidOpsState(BaseModel):
     ingestion_warnings: list[str] = Field(default_factory=list)
     token_usage: dict[str, Any] = Field(default_factory=dict)
     requirements: list[RequirementItem] = Field(default_factory=list)
+    go_no_go: GoNoGoAssessment | None = None
+    clarification_questions: list[ClarificationQuestion] = Field(default_factory=list)
+    stop_on_no_bid: bool = False
     fit_gap: list[FitGapItem] = Field(default_factory=list)
     kb_evidence: dict[str, KBChunk] = Field(default_factory=dict)  # chunk_id -> chunk
     safe_plan: SafePlan | None = None

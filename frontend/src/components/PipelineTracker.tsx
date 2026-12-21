@@ -18,6 +18,7 @@ interface PipelineTrackerProps {
   revisionLoopCount: number;
   stateRevisionCount?: number;
   backendStatus?: ThreadRunStatus | null;
+  isHaltedNoBid?: boolean;
   errorMessage: string | null;
 }
 
@@ -26,8 +27,13 @@ const STAGE_META: Record<
   { title: string; subtitle: string; modelTier: string }
 > = {
   rfp_decomposer: {
-    title: 'RFP Decomposer',
+    title: 'Decomposer',
     subtitle: 'Table & clause extraction',
+    modelTier: 'Fast · Flash',
+  },
+  bid_qualifier: {
+    title: 'Go/No-Go',
+    subtitle: 'Scorecard & pre-bid Q&A',
     modelTier: 'Fast · Flash',
   },
   fit_gap_agent: {
@@ -67,6 +73,7 @@ export const PipelineTracker: React.FC<PipelineTrackerProps> = ({
   revisionLoopCount,
   stateRevisionCount,
   backendStatus,
+  isHaltedNoBid = false,
   errorMessage,
 }) => {
   const [showEventLog, setShowEventLog] = useState<boolean>(false);
@@ -74,12 +81,16 @@ export const PipelineTracker: React.FC<PipelineTrackerProps> = ({
   const hasRevisionLoop =
     revisionLoopCount >= 1 || (stateRevisionCount ?? 0) >= 2;
 
+  const haltedNoBid = lifecycle === 'halted_no_bid' || isHaltedNoBid;
+
   const isAwaitingHitl =
-    lifecycle === 'interrupted' ||
-    (backendStatus === 'awaiting_approval' && lifecycle !== 'export_ready');
+    !haltedNoBid &&
+    (lifecycle === 'interrupted' ||
+      (backendStatus === 'awaiting_approval' && lifecycle !== 'export_ready'));
 
   const isExportReady =
-    lifecycle === 'export_ready' || backendStatus === 'completed';
+    !haltedNoBid &&
+    (lifecycle === 'export_ready' || backendStatus === 'completed');
 
   return (
     <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
@@ -107,8 +118,8 @@ export const PipelineTracker: React.FC<PipelineTrackerProps> = ({
         </button>
       </div>
 
-      {/* 4-Stage Cards */}
-      <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-4">
+      {/* 5-Stage Cards */}
+      <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-5">
         {PIPELINE_STAGES.map((nodeName, idx) => {
           const stage = stages[nodeName];
           const meta = STAGE_META[nodeName];
@@ -116,9 +127,13 @@ export const PipelineTracker: React.FC<PipelineTrackerProps> = ({
           const showStageRevision =
             nodeName === 'safe_architect' && hasRevisionLoop;
 
-          // If backend state already arrived as awaiting_approval/completed, reflect completed
+          const completedBySnapshot =
+            haltedNoBid
+              ? nodeName === 'rfp_decomposer' || nodeName === 'bid_qualifier'
+              : isAwaitingHitl || isExportReady;
+
           const effectiveStatus =
-            (isAwaitingHitl || isExportReady) && stage.status === 'pending'
+            completedBySnapshot && stage.status === 'pending'
               ? 'completed'
               : stage.status;
 
@@ -233,6 +248,33 @@ export const PipelineTracker: React.FC<PipelineTrackerProps> = ({
           </div>
           <span className="rounded-md bg-emerald-200/70 px-2.5 py-1 font-mono text-xs font-semibold text-emerald-950">
             status: export_ready
+          </span>
+        </div>
+      )}
+
+      {haltedNoBid && (
+        <div
+          data-testid="halted-nobid-banner"
+          className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-300 bg-rose-50 px-4 py-3 text-rose-950"
+        >
+          <div className="flex items-center gap-2.5">
+            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-rose-600 text-xs font-bold text-white">
+              &times;
+            </span>
+            <div>
+              <p className="text-sm font-bold">
+                Early Gate Halt — NO-BID Qualification
+              </p>
+              <p className="text-xs text-rose-800">
+                Pipeline halted cleanly after Node 0 (Go/No-Go) because{' '}
+                <code className="font-mono">stop_on_no_bid</code> was enabled,
+                saving reasoning-tier tokens. Pre-Bid Clarification Q&amp;A
+                (.xlsx) remains available below.
+              </p>
+            </div>
+          </div>
+          <span className="rounded-md bg-rose-200/70 px-2.5 py-1 font-mono text-xs font-semibold text-rose-950">
+            status: halted_no_bid
           </span>
         </div>
       )}

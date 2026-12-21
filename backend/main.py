@@ -24,6 +24,7 @@ from langgraph.types import Command
 from sse_starlette.sse import EventSourceResponse
 from starlette.datastructures import UploadFile
 
+from backend.exporters.clarifications_excel import write_clarifications
 from backend.exporters.proposal_docx import write_brief
 from backend.exporters.rtm_excel import write_rtm
 from backend.graph.state import (
@@ -43,7 +44,9 @@ load_dotenv(override=False)
 
 logger = logging.getLogger(__name__)
 
-_TERMINAL_STEP_STATUSES: frozenset[str] = frozenset({"interrupted", "export_ready", "error"})
+_TERMINAL_STEP_STATUSES: frozenset[str] = frozenset(
+    {"interrupted", "export_ready", "halted_no_bid", "error"}
+)
 _ALLOWED_UPLOAD_SUFFIXES: frozenset[str] = frozenset({".pdf", ".docx", ".md", ".markdown"})
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -518,6 +521,12 @@ def _run_status_from_inspect(bid_state: BidOpsState, status: str, running: bool)
     if status == "awaiting_approval":
         return "awaiting_approval"
     if status == "completed":
+        if (
+            bid_state.stop_on_no_bid
+            and bid_state.go_no_go is not None
+            and bid_state.go_no_go.decision == "NO_BID"
+        ):
+            return "exported"
         return "exported" if bid_state.exports else "approved"
     if status == "running" and running:
         return "running"
@@ -531,7 +540,15 @@ def _sync_index_from_checkpoint(graph: Any, run_index: RunIndex, thread_id: str)
         if not values:
             return
         bid_state = values if isinstance(values, BidOpsState) else BidOpsState.model_validate(values)
-        run_index.sync_metrics(bid_state)
+        status_override: RunStatus | None = None
+        if (
+            bid_state.stop_on_no_bid
+            and bid_state.go_no_go is not None
+            and bid_state.go_no_go.decision == "NO_BID"
+            and not bid_state.human_approved
+        ):
+            status_override = "exported"
+        run_index.sync_metrics(bid_state, status=status_override)
     except Exception:
         logger.exception("Failed to sync rfp_runs metrics for thread %s", thread_id)
 
@@ -602,24 +619,35 @@ def _seed_demo_thread() -> None:
 
     Always uses the MockLLM graph ($0 spend). The synthetic sample RFP flows through the same
     Docling ingest + PII masking pre-processor as any other run (Guardrail #3).
+    Automatically refreshes a pre-Priority-2 seeded checkpoint if `go_no_go` is absent.
     """
-    _cp, graph, bus = _runtime.get_graph(force_mock=True)
+    cp, graph, bus = _runtime.get_graph(force_mock=True)
     run_index = _runtime.get_run_index()
     tid = SEEDED_DEMO_THREAD_ID
 
     snap = graph.get_state(_thread_config(tid))
     if snap is not None and getattr(snap, "values", None):
         bid_state, _next_nodes, status = _inspect_thread_state(graph, bus, tid)
-        if run_index.get(tid) is None:
-            run_index.upsert_start(
-                tid,
-                rfp_filename=bid_state.rfp_name,
-                status=_run_status_from_inspect(bid_state, status, running=False),
-                is_seeded_demo=True,
-            )
-        run_index.mark_seeded(tid)
-        run_index.sync_metrics(bid_state)
-        return
+        if bid_state.go_no_go is not None and bid_state.clarification_questions:
+            if run_index.get(tid) is None:
+                run_index.upsert_start(
+                    tid,
+                    rfp_filename=bid_state.rfp_name,
+                    status=_run_status_from_inspect(bid_state, status, running=False),
+                    is_seeded_demo=True,
+                )
+            run_index.mark_seeded(tid)
+            run_index.sync_metrics(bid_state)
+            return
+
+        # Upgrade stale seeded checkpoint so the Go/No-Go Scorecard & Pre-Bid Q&A tab appear.
+        delete_fn = getattr(cp, "delete_thread", None)
+        if callable(delete_fn):
+            try:
+                delete_fn(tid)
+            except Exception:
+                logger.debug("Could not delete stale seeded checkpoint '%s' before refresh", tid)
+        bus.remove(tid)
 
     chunks, redaction_counts, ingestion_warnings = ingest_document_with_metadata(SAMPLE_RFP_PATH)
     initial_state = BidOpsState(
@@ -801,12 +829,14 @@ async def run_rfp(request: Request) -> RunResponse:
     doc_path: Path | None = None
     rfp_name = ""
     client_terms: list[str] = []
+    stop_on_no_bid = False
 
     if "multipart/form-data" in content_type:
         form = await request.form()
         terms_val = form.get("client_terms")
         if isinstance(terms_val, str):
             client_terms.extend(_parse_client_terms_str(terms_val))
+        stop_on_no_bid = str(form.get("stop_on_no_bid") or "").strip().lower() in _TRUTHY
 
         upload = form.get("file")
         sample_flag = str(form.get("sample") or "").strip().lower() in {"1", "true", "yes"}
@@ -849,6 +879,7 @@ async def run_rfp(request: Request) -> RunResponse:
             raise HTTPException(status_code=422, detail=f"Invalid RunRequest JSON: {exc}") from exc
 
         client_terms.extend(run_req.client_terms)
+        stop_on_no_bid = bool(run_req.stop_on_no_bid)
         if not run_req.sample:
             raise HTTPException(
                 status_code=400,
@@ -875,6 +906,7 @@ async def run_rfp(request: Request) -> RunResponse:
         chunks=chunks,
         redaction_counts=redaction_counts,
         ingestion_warnings=ingestion_warnings,
+        stop_on_no_bid=stop_on_no_bid,
     )
     run_index.upsert_start(
         thread_id,
@@ -913,14 +945,33 @@ async def stream_rfp(thread_id: str) -> EventSourceResponse:
                 )
                 yield {"event": "step", "data": ev.model_dump_json()}
             elif status == "completed":
-                ev = StepEvent(
-                    thread_id=thread_id,
-                    node="export",
-                    status="export_ready",
-                    elapsed_ms=0,
-                    summary={"exports": bid_state.exports},
-                )
-                yield {"event": "step", "data": ev.model_dump_json()}
+                if (
+                    bid_state.stop_on_no_bid
+                    and bid_state.go_no_go is not None
+                    and bid_state.go_no_go.decision == "NO_BID"
+                    and not bid_state.human_approved
+                ):
+                    ev = StepEvent(
+                        thread_id=thread_id,
+                        node="bid_qualifier",
+                        status="halted_no_bid",
+                        elapsed_ms=0,
+                        summary={
+                            "decision": bid_state.go_no_go.decision,
+                            "score": bid_state.go_no_go.composite_score,
+                            "clarifications": len(bid_state.clarification_questions),
+                        },
+                    )
+                    yield {"event": "step", "data": ev.model_dump_json()}
+                else:
+                    ev = StepEvent(
+                        thread_id=thread_id,
+                        node="export",
+                        status="export_ready",
+                        elapsed_ms=0,
+                        summary={"exports": bid_state.exports},
+                    )
+                    yield {"event": "step", "data": ev.model_dump_json()}
 
         return EventSourceResponse(_synthesized_gen())
 
@@ -1013,6 +1064,7 @@ async def approve_rfp(
         "exports": {
             "xlsx": f"/api/rfp/export/{target_id}/xlsx",
             "docx": f"/api/rfp/export/{target_id}/docx",
+            "clarifications": f"/api/rfp/export/{target_id}/clarifications",
         },
     }
 
@@ -1021,16 +1073,38 @@ async def approve_rfp(
 async def download_export(thread_id: str, format: str) -> FileResponse:
     _validate_thread_id(thread_id)
     fmt = format.strip().lower()
-    if fmt not in {"xlsx", "docx"}:
+    if fmt not in {"xlsx", "docx", "clarifications"}:
         raise HTTPException(
             status_code=404,
-            detail=f"Unknown export format '{format}'. Expected 'xlsx' or 'docx'.",
+            detail=f"Unknown export format '{format}'. Expected 'xlsx', 'docx', or 'clarifications'.",
         )
 
     _cp, graph, bus = _runtime.get_graph()
     bid_state, _next_nodes, _status = _inspect_thread_state(graph, bus, thread_id)
 
-    # Guardrail #4: strict 409 before human approval gate is completed.
+    if fmt == "clarifications":
+        if bid_state.go_no_go is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Pre-bid clarifications for thread '{thread_id}' are not ready until bid_qualifier completes.",
+            )
+        file_str = bid_state.exports.get("clarifications")
+        file_path = Path(file_str) if file_str else None
+        if file_path is None or not file_path.is_file():
+            out_root = _safe_output_subdir(thread_id)
+            out_root.mkdir(parents=True, exist_ok=True)
+            file_path = await asyncio.to_thread(
+                write_clarifications,
+                bid_state,
+                out_root / "prebid_clarifications.xlsx",
+            )
+        return FileResponse(
+            path=file_path,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            filename=f"prebid_clarifications_{thread_id}.xlsx",
+        )
+
+    # Guardrail #4: strict 409 before human approval gate is completed for RTM & Proposal Brief.
     if not bid_state.human_approved:
         raise HTTPException(
             status_code=409,

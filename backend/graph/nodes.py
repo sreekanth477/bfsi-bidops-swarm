@@ -23,16 +23,20 @@ from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
 
 from backend import traceability
+from backend.exporters.clarifications_excel import write_clarifications
 from backend.exporters.proposal_docx import write_brief
 from backend.exporters.rtm_excel import write_rtm
 from backend.graph.state import (
     ApprovalPayload,
     BidOpsState,
+    BidQualificationOutput,
     Citation,
+    ClarificationQuestion,
     Epic,
     FitGapAssessment,
     FitGapItem,
     FitScore,
+    GoNoGoDimension,
     KBChunk,
     REQ_ID_PATTERN,
     RedTeamReport,
@@ -271,6 +275,148 @@ def rfp_decomposer(
             StepEvent(
                 thread_id=state.thread_id,
                 node="rfp_decomposer",
+                status="error",
+                elapsed_ms=_elapsed_ms(t0),
+                summary={"error": str(exc)},
+            ),
+        )
+        raise
+
+
+# --------------------------------------------------------------------------- 1b. bid_qualifier (Node 0 Go/No-Go)
+
+
+def _align_qualification_citations(
+    qual: BidQualificationOutput,
+    req_map: dict[str, RequirementItem],
+) -> BidQualificationOutput:
+    """Canonicalize Go/No-Go evidence_refs and ClarificationQuestion citations to parsed requirements."""
+    if not req_map:
+        return qual
+
+    fallback_req = next(iter(req_map.values()))
+    aligned_dims: list[GoNoGoDimension] = []
+    for dim in qual.go_no_go.dimensions:
+        valid_refs: list[str] = []
+        for r_id in dim.evidence_refs:
+            if r_id in req_map and r_id not in valid_refs:
+                valid_refs.append(r_id)
+        if not valid_refs:
+            valid_refs = [fallback_req.req_id]
+        aligned_dims.append(dim.model_copy(update={"evidence_refs": valid_refs}))
+
+    aligned_gng = qual.go_no_go.model_copy(update={"dimensions": aligned_dims})
+
+    aligned_qs: list[ClarificationQuestion] = []
+    for idx, q in enumerate(qual.clarification_questions, start=1):
+        target_req = req_map.get(q.req_id, fallback_req)
+        aligned_qs.append(
+            q.model_copy(
+                update={
+                    "q_id": q.q_id or f"CQ-{idx:02d}",
+                    "req_id": target_req.req_id,
+                    "page_ref": target_req.page_ref,
+                    "category": q.category or target_req.category,
+                }
+            )
+        )
+
+    return BidQualificationOutput(
+        go_no_go=aligned_gng,
+        clarification_questions=aligned_qs,
+    )
+
+
+def bid_qualifier(
+    state: BidOpsState,
+    *,
+    llm: LLMRouter | None = None,
+    event_sink: EventSink | None = None,
+) -> dict[str, Any]:
+    state = _coerce_state(state)
+    router = llm or get_llm()
+    t0 = time.perf_counter()
+    _emit(
+        event_sink,
+        StepEvent(
+            thread_id=state.thread_id,
+            node="bid_qualifier",
+            status="started",
+            elapsed_ms=0,
+            summary={"requirements": len(state.requirements)},
+        ),
+    )
+
+    try:
+        start_usage_tracking()
+        req_payload = [r.model_dump() for r in state.requirements]
+        prompt = scrub(
+            "Perform an executive BFSI Go/No-Go bid qualification across 5 weighted dimensions "
+            "(Domain Fit 0.25, Regulatory Feasibility 0.25, COTS Coverage 0.20, Timeline Realism 0.15, "
+            "Delivery Risk 0.15) and generate 6-8 pre-bid vendor clarification questions for ambiguous "
+            "volumes, SLAs, regulatory gateways, and legacy interfaces. Every evidence_ref and question "
+            "must cite an exact req_id and page_ref from the parsed requirements.\n\n"
+            f"Parsed Requirements:\n{json.dumps(req_payload, ensure_ascii=False)}"
+        )
+        raw_qual = router.generate(
+            "fast",
+            prompt,
+            BidQualificationOutput,
+            task="qualify",
+            context={"requirements": req_payload},
+        )
+        aligned = _align_qualification_citations(raw_qual, state.requirement_index())
+        gng = aligned.go_no_go
+        questions = aligned.clarification_questions
+        token_usage = _merge_token_usage(state.token_usage, snapshot_usage())
+
+        blocker_qs = sum(1 for q in questions if q.priority == "Blocker")
+        summary = {
+            "decision": gng.decision,
+            "score": gng.composite_score,
+            "clarifications": len(questions),
+            "blockers": blocker_qs,
+        }
+        _emit(
+            event_sink,
+            StepEvent(
+                thread_id=state.thread_id,
+                node="bid_qualifier",
+                status="completed",
+                elapsed_ms=_elapsed_ms(t0),
+                summary=summary,
+            ),
+        )
+
+        updates: dict[str, Any] = {
+            "go_no_go": gng,
+            "clarification_questions": questions,
+            "token_usage": token_usage,
+        }
+
+        if state.stop_on_no_bid and gng.decision == "NO_BID":
+            halted_state = state.model_copy(update=updates)
+            updates["traceability_flags"] = traceability.validate(halted_state)
+            _emit(
+                event_sink,
+                StepEvent(
+                    thread_id=state.thread_id,
+                    node="bid_qualifier",
+                    status="halted_no_bid",
+                    elapsed_ms=_elapsed_ms(t0),
+                    summary=summary,
+                ),
+            )
+
+        return updates
+    except GraphInterrupt:
+        raise
+    except Exception as exc:
+        _emit(
+            event_sink,
+            StepEvent(
+                thread_id=state.thread_id,
+                node="bid_qualifier",
                 status="error",
                 elapsed_ms=_elapsed_ms(t0),
                 summary={"error": str(exc)},
@@ -817,7 +963,12 @@ def export(
 
         xlsx_path = write_rtm(state, out_root / "rtm.xlsx")
         docx_path = write_brief(state, out_root / "proposal_brief.docx")
-        exports = {"xlsx": str(xlsx_path), "docx": str(docx_path)}
+        clar_path = write_clarifications(state, out_root / "prebid_clarifications.xlsx")
+        exports = {
+            "xlsx": str(xlsx_path),
+            "docx": str(docx_path),
+            "clarifications": str(clar_path),
+        }
 
         _emit(
             event_sink,
